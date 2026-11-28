@@ -20,8 +20,12 @@ Any other MsgType receives a session Reject with `373=11` (Invalid MsgType).
 
 ## General rules
 - Each message lists **required** tags (must be present) and **optional** tags (accepted if present).
+- Every field must have the form `<tag>=<value>`, where the tag is a positive integer made only of digits. A field that doesn't (no `=`, an empty tag, or a non-digit in the tag) receives a session Reject with `373=0` (Invalid tag number).
+- A field with an empty value (e.g. `44=`) receives a session Reject with `373=4` (Tag specified without a value).
 - Tags not listed for a message are ignored.
-- A tag that appears more than once in a message receives a session Reject with `373=13` (Tag appears more than once).
+- A supported tag that appears more than once in a message receives a session Reject with `373=13` (Tag appears more than once). Repeated tags that aren't supported for that message are ignored like any other unsupported tag.
+- Apart from `8`, `9`, `35` (first, second, third) and `10` (last), fields may appear in any order. Header fields (`49`, `56`, `34`, `52`) are not required to come before body fields, and `373=14` (Tag specified out of required order) is never sent.
+- If a message has more than one problem, only the first one found is reported.
 
 ## Standard header and trailer
 Required on every message, in both directions.
@@ -41,19 +45,26 @@ Header violations:
 - **Garbled message** (`8`, `9`, `35` not first, second and third; BodyLength wrong; CheckSum wrong): dropped silently, no response, and the expected inbound sequence number is not incremented.
 - **BeginString is not `FIX.4.4`**: exchange sends Logout, then disconnects.
 - **CompID problem** (`49` or `56` wrong): exchange sends Logout, then disconnects.
-- **Missing required header tag** (`34`, `49`, `52`, `56`): session Reject with `373=1`.
+- **Missing `34`**: exchange sends Logout, then disconnects. A Reject can't be sent because it needs the missing sequence number for `45` RefSeqNum.
+- **Missing required header tag** (`49`, `52`, `56`): session Reject with `373=1`.
 - **Badly formatted `52`**: session Reject with `373=6`.
 
 ## Data formats
 
 | Type | Format | Example |
 |---|---|---|
-| Price | Digits, a `.`, then exactly 2 digits. No sign. Must be greater than 0 | `10.50`, `0.05` (not `10.5`, `10`, `10.500`, `0.00`) |
-| Qty | Positive whole number, digits only. No maximum | `100` |
+| Price | Digits, a `.`, then exactly 2 digits. No sign. Must be greater than 0. Maximum `21474836.47` | `10.50`, `0.05` (not `10.5`, `10`, `10.500`, `0.00`) |
+| Qty | Positive whole number, digits only. Maximum `2147483647` | `100` |
 | UTCTimestamp | `YYYYMMDD-HH:MM:SS` or `YYYYMMDD-HH:MM:SS.sss`, UTC. Outbound always includes milliseconds | `20261128-09:30:00.000` |
 | char | Single character | `1` |
+| Identifier | 1 to 20 bytes of printable ASCII. Used by `11` ClOrdID, `41` OrigClOrdID and `112` TestReqID | `ORD1` |
+| Text | Free text. Inbound `58` longer than 128 bytes is truncated to 128 bytes for logging and is not rejected | `Logging out` |
 
 Prices are converted to an integer number of ticks internally (tick size 0.01, so `10.50` → `1050`). Because every price must have exactly 2 decimal places, every valid price is on a tick.
+
+The Price and Qty maximums are the largest values the engine can store (a 32-bit signed integer, in ticks for prices). Larger values receive a session Reject with `373=5`.
+
+An Identifier that is longer than 20 bytes, or contains a byte outside printable ASCII (`0x20`–`0x7E`), receives a session Reject with `373=5`.
 
 ## Supported CompIDs
 - `EXCH` = exchange
@@ -110,14 +121,14 @@ Direction: Both
 
 | Tag | Name | Required | Rule |
 |---|---|---|---|
-| 112 | TestReqID | N | Present only when answering a Test Request. Must echo that request's `112` |
+| 112 | TestReqID | N | Identifier. Present only when answering a Test Request. Must echo that request's `112` |
 
 ### 1 - Test Request
 Direction: Both
 
 | Tag | Name | Required | Rule |
 |---|---|---|---|
-| 112 | TestReqID | Y | Any string. Answered with a Heartbeat echoing it |
+| 112 | TestReqID | Y | Identifier. Answered with a Heartbeat echoing it |
 
 ### 3 - Reject
 Direction: Both
@@ -135,9 +146,10 @@ Sent by the exchange when an inbound message is well framed but can't be accepte
 
 | Value | Meaning | Used for |
 |---|---|---|
+| 0 | Invalid tag number | Malformed field: no `=`, an empty tag, or a non-digit in the tag |
 | 1 | Required tag missing | A required tag is absent |
 | 4 | Tag specified without a value | e.g. `44=` |
-| 5 | Value is incorrect (out of range) for this tag | Unsupported values, e.g. `55` not `AAPL`, `59` not `0`, quantity `0`, `44` present on a market order |
+| 5 | Value is incorrect (out of range) for this tag | Unsupported values, e.g. `55` not `AAPL`, `59` not `0`, quantity `0`, `44` present on a market order, Price or Qty above the maximum, Identifier too long |
 | 6 | Incorrect data format for value | Value can't be parsed, e.g. `44=10.5`, `38=abc`, bad timestamp |
 | 11 | Invalid MsgType | MsgType not in the supported list |
 | 13 | Tag appears more than once | Duplicate tag in one message |
@@ -157,7 +169,7 @@ Direction: Inbound
 
 | Tag | Name | Required | Rule |
 |---|---|---|---|
-| 11 | ClOrdID | Y | Unique per client for the trading day. A duplicate gets a session Reject with `373=99` |
+| 11 | ClOrdID | Y | Identifier. Unique per client for the trading day. A duplicate gets a session Reject with `373=99` |
 | 55 | Symbol | Y | Only `AAPL` |
 | 54 | Side | Y | `1` = Buy, `2` = Sell |
 | 60 | TransactTime | Y | UTCTimestamp |
@@ -173,8 +185,8 @@ Direction: Inbound
 
 | Tag | Name | Required | Rule |
 |---|---|---|---|
-| 41 | OrigClOrdID | Y | ClOrdID of the order to cancel. Must name a live (resting) order belonging to the same client |
-| 11 | ClOrdID | Y | New ClOrdID for this cancel request. Unique per client for the trading day |
+| 41 | OrigClOrdID | Y | Identifier. ClOrdID of the order to cancel. Must name a live (resting) order belonging to the same client |
+| 11 | ClOrdID | Y | Identifier. New ClOrdID for this cancel request. Unique per client for the trading day |
 | 55 | Symbol | Y | Must match the original order |
 | 54 | Side | Y | Must match the original order |
 | 60 | TransactTime | Y | UTCTimestamp |
