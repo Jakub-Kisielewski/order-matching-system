@@ -43,9 +43,9 @@ Required on every message, in both directions.
 
 Header violations:
 - **Garbled message** (`8`, `9`, `35` not first, second and third; BodyLength wrong; CheckSum wrong): dropped silently, no response, and the expected inbound sequence number is not incremented.
-- **BeginString is not `FIX.4.4`**: exchange sends Logout, then disconnects.
+- **BeginString is not `FIX.4.4`**: exchange sends Logout, then disconnects. Before a successful Logon the client's CompID isn't known, so the exchange disconnects without sending anything (see Logout sequence).
 - **CompID problem** (`49` or `56` wrong): exchange sends Logout, then disconnects.
-- **Missing `34`**: exchange sends Logout, then disconnects. A Reject can't be sent because it needs the missing sequence number for `45` RefSeqNum.
+- **Missing or badly formatted `34`** (not a positive integer, e.g. `34=0` or `34=2a`): exchange sends Logout, then disconnects. A Reject can't be sent because it needs a valid sequence number for `45` RefSeqNum. A badly formatted `34` is treated exactly like a missing one.
 - **Missing required header tag** (`49`, `52`, `56`): session Reject with `373=1`.
 - **Badly formatted `52`**: session Reject with `373=6`.
 
@@ -82,9 +82,12 @@ Multiple clients may be connected at the same time. Each CompID may have at most
 
 ### Logon sequence
 1. The first message on a new connection must be a Logon. If anything else arrives first, the exchange disconnects without responding.
-2. The exchange validates the Logon. If it's valid, the exchange responds with its own Logon. Both sides start at `34=1`.
-3. If the Logon is invalid (bad `98`, `108` or `141`, or unknown CompID), the exchange sends Logout with a reason in `58`, then disconnects.
-4. If the CompID already has a live session, the exchange sends Logout to the new connection and closes it. The existing session is unaffected.
+2. If no Logon arrives within 10 seconds of the connection opening, the exchange disconnects without responding.
+3. The exchange validates the Logon. If it's valid, the exchange responds with its own Logon. Both sides start at `34=1`.
+4. If `49` is missing or isn't one of the client CompIDs, the exchange disconnects without sending anything, because it doesn't know which client to address.
+5. If the Logon is otherwise invalid (bad `98`, `108` or `141`, or `56` not `EXCH`), the exchange sends Logout with a reason in `58`, then disconnects.
+6. If the CompID already has a live session, the exchange sends Logout to the new connection and closes it. The existing session is unaffected.
+7. A Logon received on a session that is already logged on: the exchange sends Logout, then disconnects.
 
 ### Heartbeats and test requests
 - Heartbeat interval is fixed at 30 seconds (`108=30`).
@@ -95,7 +98,10 @@ Multiple clients may be connected at the same time. Each CompID may have at most
 
 ### Logout sequence
 - On receiving a Logout, the receiving side replies with its own Logout, then the connection closes.
-- When the exchange initiates a Logout, it waits for the client's Logout reply and then closes. If no reply arrives within 30 seconds, it closes anyway.
+- **Logout because of an error.** Wherever these rules say the exchange "sends Logout, then disconnects" (sequence gap or sequence number too low, CompID problem, BeginString mismatch, missing or badly formatted `34`, Test Request timeout, invalid or duplicate Logon, a second Logon), the exchange closes the connection as soon as the Logout has been sent. It doesn't wait for a reply.
+- **Deliberate Logout** (e.g. exchange shutdown). The exchange sends Logout, waits for the client's Logout reply, then closes. If no reply arrives within 30 seconds, it closes anyway.
+- While waiting for that reply, the exchange ignores every inbound message except the client's Logout. Orders and cancels received in that time are not passed to the engine.
+- **Unknown client.** When the exchange would send a Logout but doesn't know which client it's talking to (before a successful Logon, with `49` missing or not a client CompID), it closes the connection without sending anything.
 
 ## Order identifiers
 - `11` ClOrdID is chosen by the client. It must be unique per client CompID for the whole trading day (the lifetime of the exchange process), not just per session. This means a client that reconnects mid-day cannot reuse the ClOrdID of an order it sent earlier.
