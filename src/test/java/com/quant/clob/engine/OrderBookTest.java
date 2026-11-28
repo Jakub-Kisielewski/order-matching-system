@@ -2,8 +2,11 @@ package com.quant.clob.engine;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.Random;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -294,6 +297,265 @@ final class OrderBookTest {
     assertEquals(0, orderBook.sellTree.size());
     assertEquals(0, orderBook.buyTree.size());
     assertEquals(0, orders.size());
+  }
+
+  @Test
+  void getBestBid_OutOfOrderInserts_Success() {
+    Order order1 = new Order();
+    order1.idNumber = 1;
+    order1.price = 10;
+    order1.isBuy = true;
+    order1.shares = 5;
+    Order order2 = new Order();
+    order2.idNumber = 2;
+    order2.price = 12;
+    order2.isBuy = true;
+    order2.shares = 5;
+    Order order3 = new Order();
+    order3.idNumber = 3;
+    order3.price = 11;
+    order3.isBuy = true;
+    order3.shares = 5;
+    orderBook.executeOrder(order1);
+    assertEquals(10, orderBook.getBestBid().priceLevel);
+    orderBook.executeOrder(order2);
+    assertEquals(12, orderBook.getBestBid().priceLevel);
+    orderBook.executeOrder(order3);
+    assertEquals(12, orderBook.getBestBid().priceLevel);
+    assertEquals(null, orderBook.getBestAsk());
+  }
+
+  @Test
+  void getBestAsk_OutOfOrderInserts_Success() {
+    Order order1 = new Order();
+    order1.idNumber = 1;
+    order1.price = 12;
+    order1.isBuy = false;
+    order1.shares = 5;
+    Order order2 = new Order();
+    order2.idNumber = 2;
+    order2.price = 10;
+    order2.isBuy = false;
+    order2.shares = 5;
+    Order order3 = new Order();
+    order3.idNumber = 3;
+    order3.price = 11;
+    order3.isBuy = false;
+    order3.shares = 5;
+    orderBook.executeOrder(order1);
+    assertEquals(12, orderBook.getBestAsk().priceLevel);
+    orderBook.executeOrder(order2);
+    assertEquals(10, orderBook.getBestAsk().priceLevel);
+    orderBook.executeOrder(order3);
+    assertEquals(10, orderBook.getBestAsk().priceLevel);
+    assertEquals(null, orderBook.getBestBid());
+  }
+
+  @Test
+  void getBestAsk_BestLevelFilled_Success() {
+    Order order1 = new Order();
+    order1.idNumber = 1;
+    order1.price = 10;
+    order1.isBuy = false;
+    order1.shares = 5;
+    Order order2 = new Order();
+    order2.idNumber = 2;
+    order2.price = 11;
+    order2.isBuy = false;
+    order2.shares = 5;
+    orderBook.executeOrder(order1);
+    orderBook.executeOrder(order2);
+    Order orderToFill = new Order();
+    orderToFill.idNumber = 3;
+    orderToFill.isBuy = true;
+    orderToFill.shares = 5;
+    orderToFill.isMarketOrder = true;
+    orderBook.executeOrder(orderToFill);
+    assertEquals(11, orderBook.getBestAsk().priceLevel);
+    assertEquals(null, orderBook.getBestAsk().betterLevel);
+  }
+
+  @Test
+  void getBestBid_BestLevelFilled_Success() {
+    Order order1 = new Order();
+    order1.idNumber = 1;
+    order1.price = 11;
+    order1.isBuy = true;
+    order1.shares = 5;
+    Order order2 = new Order();
+    order2.idNumber = 2;
+    order2.price = 10;
+    order2.isBuy = true;
+    order2.shares = 5;
+    orderBook.executeOrder(order1);
+    orderBook.executeOrder(order2);
+    Order orderToFill = new Order();
+    orderToFill.idNumber = 3;
+    orderToFill.price = 11;
+    orderToFill.isBuy = false;
+    orderToFill.shares = 5;
+    orderToFill.isMarketOrder = false;
+    orderBook.executeOrder(orderToFill);
+    assertEquals(10, orderBook.getBestBid().priceLevel);
+    assertEquals(null, orderBook.getBestBid().betterLevel);
+    assertEquals(null, orderBook.getBestAsk());
+  }
+
+  @Test
+  void getBestAsk_AllLevelsSwept_Success() {
+    Order order1 = new Order();
+    order1.idNumber = 1;
+    order1.price = 10;
+    order1.isBuy = false;
+    order1.shares = 5;
+    Order order2 = new Order();
+    order2.idNumber = 2;
+    order2.price = 11;
+    order2.isBuy = false;
+    order2.shares = 5;
+    orderBook.executeOrder(order1);
+    orderBook.executeOrder(order2);
+    Order orderToFill = new Order();
+    orderToFill.idNumber = 3;
+    orderToFill.price = 12;
+    orderToFill.isBuy = true;
+    orderToFill.shares = 15;
+    orderToFill.isMarketOrder = false;
+    orderBook.executeOrder(orderToFill);
+    assertEquals(null, orderBook.getBestAsk());
+    assertEquals(12, orderBook.getBestBid().priceLevel);
+  }
+
+  @Test
+  void getBestBid_CancelBestLevel_Success() {
+    Order order1 = new Order();
+    order1.idNumber = 1;
+    order1.price = 12;
+    order1.isBuy = true;
+    order1.shares = 5;
+    Order order2 = new Order();
+    order2.idNumber = 2;
+    order2.price = 11;
+    order2.isBuy = true;
+    order2.shares = 5;
+    orderBook.executeOrder(order1);
+    orderBook.executeOrder(order2);
+    orderBook.cancelOrder(order1);
+    assertEquals(11, orderBook.getBestBid().priceLevel);
+    assertEquals(null, orderBook.getBestBid().betterLevel);
+    orderBook.cancelOrder(order2);
+    assertEquals(null, orderBook.getBestBid());
+  }
+
+  @Test
+  void getBestBid_CancelMiddleLevel_Success() {
+    Order order1 = new Order();
+    order1.idNumber = 1;
+    order1.price = 12;
+    order1.isBuy = true;
+    order1.shares = 5;
+    Order order2 = new Order();
+    order2.idNumber = 2;
+    order2.price = 11;
+    order2.isBuy = true;
+    order2.shares = 5;
+    Order order3 = new Order();
+    order3.idNumber = 3;
+    order3.price = 10;
+    order3.isBuy = true;
+    order3.shares = 5;
+    orderBook.executeOrder(order1);
+    orderBook.executeOrder(order2);
+    orderBook.executeOrder(order3);
+    orderBook.cancelOrder(order2);
+    PriceLevel bestBid = orderBook.getBestBid();
+    assertEquals(12, bestBid.priceLevel);
+    assertEquals(10, bestBid.worseLevel.priceLevel);
+    assertEquals(bestBid, bestBid.worseLevel.betterLevel);
+  }
+
+  @Test
+  void getBestBid_CancelWorstLevel_Success() {
+    Order order1 = new Order();
+    order1.idNumber = 1;
+    order1.price = 12;
+    order1.isBuy = true;
+    order1.shares = 5;
+    Order order2 = new Order();
+    order2.idNumber = 2;
+    order2.price = 11;
+    order2.isBuy = true;
+    order2.shares = 5;
+    orderBook.executeOrder(order1);
+    orderBook.executeOrder(order2);
+    orderBook.cancelOrder(order2);
+    assertEquals(12, orderBook.getBestBid().priceLevel);
+    assertEquals(null, orderBook.getBestBid().worseLevel);
+  }
+
+  @Test
+  void getBestBid_PartialFillKeepsBestLevel_Success() {
+    Order order1 = new Order();
+    order1.idNumber = 1;
+    order1.price = 10;
+    order1.isBuy = true;
+    order1.shares = 10;
+    orderBook.executeOrder(order1);
+    PriceLevel bestBidBefore = orderBook.getBestBid();
+    Order orderToFill = new Order();
+    orderToFill.idNumber = 2;
+    orderToFill.isBuy = false;
+    orderToFill.shares = 4;
+    orderToFill.isMarketOrder = true;
+    orderBook.executeOrder(orderToFill);
+    assertEquals(bestBidBefore, orderBook.getBestBid());
+    assertEquals(6, orderBook.getBestBid().totalVolume);
+  }
+
+  // random mix of limit orders, market orders and cancels.
+  // after every operation the best pointers and level links must agree with the trees.
+  @Test
+  void bestPointers_RandomOperations_Success() {
+    Random random = new Random(42);
+    int idNumber = 1;
+    for (int i = 0; i < 20000; i++) {
+      int action = random.nextInt(10);
+      if (action < 2 && !orders.isEmpty()) {
+        List<Order> restingOrders = new ArrayList<>(orders.values());
+        orderBook.cancelOrder(restingOrders.get(random.nextInt(restingOrders.size())));
+      } else {
+        Order order = new Order();
+        order.idNumber = idNumber++;
+        order.isBuy = random.nextBoolean();
+        order.shares = 1 + random.nextInt(10);
+        order.isMarketOrder = action == 2;
+        order.price = order.isMarketOrder ? 0 : 1 + random.nextInt(20);
+        orderBook.executeOrder(order);
+      }
+      assertBestPointersMatchTrees();
+    }
+  }
+
+  private void assertBestPointersMatchTrees() {
+    assertEquals(orderBook.buyTree.isEmpty() ? null : orderBook.buyTree.firstEntry().getValue(), orderBook.getBestBid());
+    assertEquals(orderBook.sellTree.isEmpty() ? null : orderBook.sellTree.firstEntry().getValue(), orderBook.getBestAsk());
+    assertLevelLinksMatchTree(orderBook.buyTree, orderBook.getBestBid());
+    assertLevelLinksMatchTree(orderBook.sellTree, orderBook.getBestAsk());
+    if (orderBook.getBestBid() != null && orderBook.getBestAsk() != null) {
+      assertEquals(true, orderBook.getBestBid().priceLevel < orderBook.getBestAsk().priceLevel);
+    }
+  }
+
+  private void assertLevelLinksMatchTree(Map<Integer, PriceLevel> tree, PriceLevel bestLevel) {
+    PriceLevel expectedBetterLevel = null;
+    PriceLevel currentLevel = bestLevel;
+    for (PriceLevel treeLevel : tree.values()) {
+      assertEquals(treeLevel, currentLevel);
+      assertEquals(expectedBetterLevel, currentLevel.betterLevel);
+      expectedBetterLevel = currentLevel;
+      currentLevel = currentLevel.worseLevel;
+    }
+    assertEquals(null, currentLevel);
   }
 
 }

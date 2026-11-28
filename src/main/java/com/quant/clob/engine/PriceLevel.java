@@ -9,6 +9,8 @@ final class PriceLevel {
     int totalVolume = 0;
     Order headOrder; // oldest order
     Order tailOrder; // newest order
+    PriceLevel betterLevel; // neighbouring level closer to the top of the book (higher bid / lower ask)
+    PriceLevel worseLevel; // neighbouring level further from the top of the book (lower bid / higher ask)
 
     PriceLevel() {
         this.priceLevel = 0;
@@ -16,6 +18,8 @@ final class PriceLevel {
         this.totalVolume = 0;
         this.headOrder = null;
         this.tailOrder = null;
+        this.betterLevel = null;
+        this.worseLevel = null;
     }
 
     void addOrder(Order order) {
@@ -78,6 +82,8 @@ final class PriceLevel {
         priceLevel.totalVolume = 0;
         priceLevel.headOrder = null;
         priceLevel.tailOrder = null;
+        priceLevel.betterLevel = null;
+        priceLevel.worseLevel = null;
     }
 
     @Override

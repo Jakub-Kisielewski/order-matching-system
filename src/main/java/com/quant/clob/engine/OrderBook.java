@@ -13,6 +13,9 @@ final class OrderBook implements MatchListener {
 
     private final PriceLevelPool priceLevelPool;
 
+    private PriceLevel bestBid; // highest buy price level, null when no bids
+    private PriceLevel bestAsk; // lowest sell price level, null when no asks
+
     public OrderBook(Map<Integer, PriceLevel> buyPriceLevels, Map<Integer, PriceLevel> sellPriceLevels, Map<Integer, Order> orders, PriceLevelPool priceLevelPool) {
         buyTree = new TreeMap<>(Collections.reverseOrder());
         sellTree = new TreeMap<>();
@@ -25,20 +28,14 @@ final class OrderBook implements MatchListener {
     void executeOrder(Order order) {
         PriceLevel priceLevelOrderAddedTo;
         if (order.isMarketOrder) {
-        priceLevelOrderAddedTo = executeMarketOrder(order);
+            priceLevelOrderAddedTo = executeMarketOrder(order);
         } else {
-        priceLevelOrderAddedTo = executeLimitOrder(order);
+            priceLevelOrderAddedTo = executeLimitOrder(order);
         }
 
         if (priceLevelOrderAddedTo == null) {
             freeOrderObject(order);
             return;
-        }
-
-        if (order.isBuy && !(buyPriceLevels.containsKey(priceLevelOrderAddedTo.priceLevel))) {
-            buyPriceLevels.put(priceLevelOrderAddedTo.priceLevel, priceLevelOrderAddedTo);
-        } else if (!(order.isBuy) && !(sellPriceLevels.containsKey(priceLevelOrderAddedTo.priceLevel))) {
-            sellPriceLevels.put(priceLevelOrderAddedTo.priceLevel, priceLevelOrderAddedTo);
         }
 
         orders.put(order.idNumber, order);
@@ -48,31 +45,23 @@ final class OrderBook implements MatchListener {
     // removes unfulfilled market orders 
     private PriceLevel executeMarketOrder(Order order) {
         if (order.isBuy) {
-            while (order.shares > 0) {
-                PriceLevel currentBestAsk = getBestAsk();
-                if (currentBestAsk == null) {
-                    return null;
-                }
+            while (order.shares > 0 && bestAsk != null) {
+                PriceLevel currentBestAsk = bestAsk;
 
                 currentBestAsk.fillOrder(order, this);
 
                 if (currentBestAsk.isEmpty()) {
-                    PriceLevel removedPriceLevel = sellTree.remove(currentBestAsk.priceLevel);
-                    freePriceLevelObject(removedPriceLevel); // think about removing this from here
+                    removeSellPriceLevel(currentBestAsk);
                 }
             }
         } else {
-            while (order.shares > 0) {
-                PriceLevel currentBestBid = getBestBid();
-                if (currentBestBid == null) {
-                    return null;
-                }
+            while (order.shares > 0 && bestBid != null) {
+                PriceLevel currentBestBid = bestBid;
 
                 currentBestBid.fillOrder(order, this);
 
                 if (currentBestBid.isEmpty()) {
-                    PriceLevel removedPriceLevel = buyTree.remove(currentBestBid.priceLevel);
-                    freePriceLevelObject(removedPriceLevel);
+                    removeBuyPriceLevel(currentBestBid);
                 }
             }
         }
@@ -81,51 +70,33 @@ final class OrderBook implements MatchListener {
 
     private PriceLevel executeLimitOrder(Order order) {
         if (order.isBuy) {
-            if (getBestAsk() == null) {
-                return addOrderToBuyTree(order);
-            }
-
-            while (order.price >= getBestAsk().priceLevel) {
-                PriceLevel currentBestAsk = getBestAsk();
+            while (bestAsk != null && order.price >= bestAsk.priceLevel) {
+                PriceLevel currentBestAsk = bestAsk;
 
                 currentBestAsk.fillOrder(order, this);
 
                 if (currentBestAsk.isEmpty()) {
-                    PriceLevel removedPriceLevel = sellTree.remove(currentBestAsk.priceLevel);
-                    freePriceLevelObject(removedPriceLevel);
+                    removeSellPriceLevel(currentBestAsk);
                 }
 
                 if (order.shares == 0) {
                     return null;
-                }
-                
-                if (sellTree.isEmpty()) {
-                    break;
                 }
             }
 
             return addOrderToBuyTree(order);
         } else {
-            if (getBestBid() == null) {
-                return addOrderToSellTree(order);
-            }
-
-            while (order.price <= getBestBid().priceLevel) {
-                PriceLevel currentBestBid = getBestBid();
+            while (bestBid != null && order.price <= bestBid.priceLevel) {
+                PriceLevel currentBestBid = bestBid;
 
                 currentBestBid.fillOrder(order, this);
 
                 if (currentBestBid.isEmpty()) {
-                    PriceLevel removedPriceLevel = buyTree.remove(currentBestBid.priceLevel);
-                    freePriceLevelObject(removedPriceLevel);
+                    removeBuyPriceLevel(currentBestBid);
                 }
 
                 if (order.shares == 0) {
                     return null;
-                }
-
-                if (buyTree.isEmpty()) {
-                    break;
                 }
             }
 
@@ -143,15 +114,13 @@ final class OrderBook implements MatchListener {
             priceLevel = buyPriceLevels.get(order.price);
             priceLevel.removeOrder(order);
             if (priceLevel.isEmpty()) {
-                buyTree.remove(priceLevel.priceLevel);
-                freePriceLevelObject(priceLevel);
+                removeBuyPriceLevel(priceLevel);
             }
         } else {
             priceLevel = sellPriceLevels.get(order.price);
             priceLevel.removeOrder(order);
             if (priceLevel.isEmpty()) {
-                sellTree.remove(priceLevel.priceLevel);
-                freePriceLevelObject(priceLevel);
+                removeSellPriceLevel(priceLevel);
             }
         }
 
@@ -160,25 +129,81 @@ final class OrderBook implements MatchListener {
 
     // helpers
     PriceLevel addOrderToBuyTree(Order order) {
-        PriceLevel priceLevel = buyTree.computeIfAbsent(order.price, price -> {
-            PriceLevel newPriceLevel = priceLevelPool.getNewPriceLevel();
-            newPriceLevel.priceLevel = price;
-            return newPriceLevel;
-        });
-        
+        PriceLevel priceLevel = buyPriceLevels.get(order.price);
+        if (priceLevel == null) {
+            priceLevel = createPriceLevel(buyTree, buyPriceLevels, order.price);
+            if (priceLevel.betterLevel == null) {
+                bestBid = priceLevel;
+            }
+        }
+
         priceLevel.addOrder(order);
         return priceLevel;
     }
 
     PriceLevel addOrderToSellTree(Order order) {
-        PriceLevel priceLevel = sellTree.computeIfAbsent(order.price, price -> {
-            PriceLevel newPriceLevel = priceLevelPool.getNewPriceLevel(); 
-            newPriceLevel.priceLevel = price;
-            return newPriceLevel;
-        });
-        
+        PriceLevel priceLevel = sellPriceLevels.get(order.price);
+        if (priceLevel == null) {
+            priceLevel = createPriceLevel(sellTree, sellPriceLevels, order.price);
+            if (priceLevel.betterLevel == null) {
+                bestAsk = priceLevel;
+            }
+        }
+
         priceLevel.addOrder(order);
         return priceLevel;
+    }
+
+    private PriceLevel createPriceLevel(TreeMap<Integer, PriceLevel> tree, Map<Integer, PriceLevel> priceLevels, int price) {
+        PriceLevel newPriceLevel = priceLevelPool.getNewPriceLevel();
+        newPriceLevel.priceLevel = price;
+        tree.put(price, newPriceLevel);
+        priceLevels.put(price, newPriceLevel);
+
+        Integer betterPrice = tree.lowerKey(price);
+        Integer worsePrice = tree.higherKey(price);
+        PriceLevel betterLevel = betterPrice == null ? null : tree.get(betterPrice);
+        PriceLevel worseLevel = worsePrice == null ? null : tree.get(worsePrice);
+
+        newPriceLevel.betterLevel = betterLevel;
+        newPriceLevel.worseLevel = worseLevel;
+        if (betterLevel != null) {
+            betterLevel.worseLevel = newPriceLevel;
+        }
+        if (worseLevel != null) {
+            worseLevel.betterLevel = newPriceLevel;
+        }
+
+        return newPriceLevel;
+    }
+
+    private void removeBuyPriceLevel(PriceLevel priceLevel) {
+        if (priceLevel == bestBid) {
+            bestBid = priceLevel.worseLevel;
+        }
+        unlinkPriceLevel(priceLevel);
+        buyTree.remove(priceLevel.priceLevel);
+        buyPriceLevels.remove(priceLevel.priceLevel);
+        PriceLevel.freePriceLevelObject(priceLevel);
+    }
+
+    private void removeSellPriceLevel(PriceLevel priceLevel) {
+        if (priceLevel == bestAsk) {
+            bestAsk = priceLevel.worseLevel;
+        }
+        unlinkPriceLevel(priceLevel);
+        sellTree.remove(priceLevel.priceLevel);
+        sellPriceLevels.remove(priceLevel.priceLevel);
+        PriceLevel.freePriceLevelObject(priceLevel);
+    }
+
+    private static void unlinkPriceLevel(PriceLevel priceLevel) {
+        if (priceLevel.betterLevel != null) {
+            priceLevel.betterLevel.worseLevel = priceLevel.worseLevel;
+        }
+        if (priceLevel.worseLevel != null) {
+            priceLevel.worseLevel.betterLevel = priceLevel.betterLevel;
+        }
     }
 
     static void freeOrderBookObject(OrderBook orderBook) {
@@ -187,16 +212,8 @@ final class OrderBook implements MatchListener {
         orderBook.buyPriceLevels.clear();
         orderBook.sellPriceLevels.clear();
         orderBook.orders.clear();
-    }
-
-    private final void freePriceLevelObject(PriceLevel priceLevel) {
-        if (buyPriceLevels.containsKey(priceLevel.priceLevel)) {
-            buyPriceLevels.remove(priceLevel.priceLevel);
-        } else {
-            sellPriceLevels.remove(priceLevel.priceLevel);
-        }
-
-        PriceLevel.freePriceLevelObject(priceLevel);
+        orderBook.bestBid = null;
+        orderBook.bestAsk = null;
     }
 
     private final void freeOrderObject(Order order) {
@@ -204,12 +221,12 @@ final class OrderBook implements MatchListener {
         Order.freeOrderObject(order);
     }
     
-    private PriceLevel getBestBid() {
-        return buyTree.isEmpty() ? null : buyTree.firstEntry().getValue();
+    PriceLevel getBestBid() {
+        return bestBid;
     }
 
-    private PriceLevel getBestAsk() {
-        return sellTree.isEmpty() ? null : sellTree.firstEntry().getValue();
+    PriceLevel getBestAsk() {
+        return bestAsk;
     }
 
     @Override
