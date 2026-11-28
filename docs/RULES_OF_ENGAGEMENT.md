@@ -1,0 +1,217 @@
+# Rules of Engagement
+This document specifies the subset of FIX 4.4 this order matching system accepts.
+
+Field separator is SOH (`0x01`), shown as `|` below.
+
+## Supported MsgTypes
+
+| MsgType | Name | Direction |
+|---|---|---|
+| A | Logon | Both |
+| 0 | Heartbeat | Both |
+| 1 | Test Request | Both |
+| 3 | Reject | Both |
+| 5 | Logout | Both |
+| D | NewOrderSingle | Inbound (client → exchange) |
+| F | Order Cancel Request | Inbound (client → exchange) |
+| 9 | Order Cancel Reject | Outbound (exchange → client) |
+
+Any other MsgType receives a session Reject with `373=11` (Invalid MsgType).
+
+## General rules
+- Each message lists **required** tags (must be present) and **optional** tags (accepted if present).
+- Tags not listed for a message are ignored.
+- A tag that appears more than once in a message receives a session Reject with `373=13` (Tag appears more than once).
+
+## Standard header and trailer
+Required on every message, in both directions.
+
+| Tag | Name | Rule |
+|---|---|---|
+| 8 | BeginString | Must be the first field. Must be `FIX.4.4` |
+| 9 | BodyLength | Must be the second field. Byte count from after the SOH ending `9=` up to and including the SOH before `10=` |
+| 35 | MsgType | Must be the third field |
+| 49 | SenderCompID | Inbound: must be one of the client CompIDs and match the CompID that logged on for this session. Outbound: `EXCH` |
+| 56 | TargetCompID | Inbound: must be `EXCH`. Outbound: the client's CompID |
+| 34 | MsgSeqNum | Positive integer, see Sequence numbers |
+| 52 | SendingTime | UTCTimestamp, see Data formats |
+| 10 | CheckSum | Must be the last field. Sum of all bytes from `8=` up to and including the SOH before `10=`, mod 256, as exactly 3 digits |
+
+Header violations:
+- **Garbled message** (`8`, `9`, `35` not first, second and third; BodyLength wrong; CheckSum wrong): dropped silently, no response, and the expected inbound sequence number is not incremented.
+- **BeginString is not `FIX.4.4`**: exchange sends Logout, then disconnects.
+- **CompID problem** (`49` or `56` wrong): exchange sends Logout, then disconnects.
+- **Missing required header tag** (`34`, `49`, `52`, `56`): session Reject with `373=1`.
+- **Badly formatted `52`**: session Reject with `373=6`.
+
+## Data formats
+
+| Type | Format | Example |
+|---|---|---|
+| Price | Digits, a `.`, then exactly 2 digits. No sign. Must be greater than 0 | `10.50`, `0.05` (not `10.5`, `10`, `10.500`, `0.00`) |
+| Qty | Positive whole number, digits only. No maximum | `100` |
+| UTCTimestamp | `YYYYMMDD-HH:MM:SS` or `YYYYMMDD-HH:MM:SS.sss`, UTC. Outbound always includes milliseconds | `20261128-09:30:00.000` |
+| char | Single character | `1` |
+
+Prices are converted to an integer number of ticks internally (tick size 0.01, so `10.50` → `1050`). Because every price must have exactly 2 decimal places, every valid price is on a tick.
+
+## Supported CompIDs
+- `EXCH` = exchange
+- `CLIENT1` … `CLIENT100` = clients
+
+Multiple clients may be connected at the same time. Each CompID may have at most one live session.
+
+## Sessions
+
+### Sequence numbers
+- Each session has two independent sequence numbers, one per direction.
+- Sequence numbers reset to 1 on each logon (see Logon, `141=Y`).
+- Inbound `34` higher than expected (gap): exchange sends Logout, then disconnects. Resend requests are not supported.
+- Inbound `34` lower than expected: exchange sends Logout, then disconnects.
+
+### Logon sequence
+1. The first message on a new connection must be a Logon. If anything else arrives first, the exchange disconnects without responding.
+2. The exchange validates the Logon. If it's valid, the exchange responds with its own Logon. Both sides start at `34=1`.
+3. If the Logon is invalid (bad `98`, `108` or `141`, or unknown CompID), the exchange sends Logout with a reason in `58`, then disconnects.
+4. If the CompID already has a live session, the exchange sends Logout to the new connection and closes it. The existing session is unaffected.
+
+### Heartbeats and test requests
+- Heartbeat interval is fixed at 30 seconds (`108=30`).
+- Each side sends a Heartbeat if it has sent no other message for 30 seconds.
+- If the exchange receives no message for 36 seconds (1.2 × 30), it sends a Test Request.
+- If no Heartbeat echoing that `112` arrives within a further 30 seconds, the exchange sends Logout, then disconnects.
+- When the exchange receives a Test Request, it immediately replies with a Heartbeat echoing `112`.
+
+### Logout sequence
+- On receiving a Logout, the receiving side replies with its own Logout, then the connection closes.
+- When the exchange initiates a Logout, it waits for the client's Logout reply and then closes. If no reply arrives within 30 seconds, it closes anyway.
+
+## Order identifiers
+- `11` ClOrdID is chosen by the client. It must be unique per client CompID for the whole trading day (the lifetime of the exchange process), not just per session. This means a client that reconnects mid-day cannot reuse the ClOrdID of an order it sent earlier.
+- ClOrdIDs are namespaced per client, so two different clients may use the same ClOrdID.
+- Cancel requests need their own new, unique ClOrdID.
+- `37` OrderID is the exchange's internal integer order ID.
+
+## Message definitions
+
+### A - Logon
+Direction: Both
+
+| Tag | Name | Required | Rule |
+|---|---|---|---|
+| 98 | EncryptMethod | Y | Must be `0` (none) |
+| 108 | HeartBtInt | Y | Must be `30` |
+| 141 | ResetSeqNumFlag | Y | Must be `Y` |
+
+The exchange's Logon response contains `98=0`, `108=30` and `141=Y`.
+
+### 0 - Heartbeat
+Direction: Both
+
+| Tag | Name | Required | Rule |
+|---|---|---|---|
+| 112 | TestReqID | N | Present only when answering a Test Request. Must echo that request's `112` |
+
+### 1 - Test Request
+Direction: Both
+
+| Tag | Name | Required | Rule |
+|---|---|---|---|
+| 112 | TestReqID | Y | Any string. Answered with a Heartbeat echoing it |
+
+### 3 - Reject
+Direction: Both
+
+Sent by the exchange when an inbound message is well framed but can't be accepted. When received from a client, it is logged and gets no response.
+
+| Tag | Name | Required | Rule |
+|---|---|---|---|
+| 45 | RefSeqNum | Y | `34` of the message being rejected |
+| 371 | RefTagID | N | The tag that caused the rejection. The exchange always sends it when one specific tag is at fault |
+| 373 | SessionRejectReason | N | Always sent by the exchange. Values below |
+| 58 | Text | N | Always sent by the exchange. Human-readable reason |
+
+`373` values used by the exchange:
+
+| Value | Meaning | Used for |
+|---|---|---|
+| 1 | Required tag missing | A required tag is absent |
+| 4 | Tag specified without a value | e.g. `44=` |
+| 5 | Value is incorrect (out of range) for this tag | Unsupported values, e.g. `55` not `AAPL`, `59` not `0`, quantity `0`, `44` present on a market order |
+| 6 | Incorrect data format for value | Value can't be parsed, e.g. `44=10.5`, `38=abc`, bad timestamp |
+| 11 | Invalid MsgType | MsgType not in the supported list |
+| 13 | Tag appears more than once | Duplicate tag in one message |
+| 99 | Other | Duplicate ClOrdID on a NewOrderSingle |
+
+A rejected message still counts for sequence numbering: the expected inbound `34` is incremented.
+
+### 5 - Logout
+Direction: Both
+
+| Tag | Name | Required | Rule |
+|---|---|---|---|
+| 58 | Text | N | Reason for the logout. The exchange always sends it |
+
+### D - NewOrderSingle
+Direction: Inbound
+
+| Tag | Name | Required | Rule |
+|---|---|---|---|
+| 11 | ClOrdID | Y | Unique per client for the trading day. A duplicate gets a session Reject with `373=99` |
+| 55 | Symbol | Y | Only `AAPL` |
+| 54 | Side | Y | `1` = Buy, `2` = Sell |
+| 60 | TransactTime | Y | UTCTimestamp |
+| 38 | OrderQty | Y | Qty format. Must be greater than 0 |
+| 40 | OrdType | Y | `1` = Market, `2` = Limit |
+| 44 | Price | Conditional | Required when `40=2`. Must be absent when `40=1`. Price format |
+| 59 | TimeInForce | N | Only `0` (Day). If absent, defaults to Day |
+
+Invalid orders receive a session Reject (`35=3`) with the relevant `373` and `371`.
+
+### F - Order Cancel Request
+Direction: Inbound
+
+| Tag | Name | Required | Rule |
+|---|---|---|---|
+| 41 | OrigClOrdID | Y | ClOrdID of the order to cancel. Must name a live (resting) order belonging to the same client |
+| 11 | ClOrdID | Y | New ClOrdID for this cancel request. Unique per client for the trading day |
+| 55 | Symbol | Y | Must match the original order |
+| 54 | Side | Y | Must match the original order |
+| 60 | TransactTime | Y | UTCTimestamp |
+| 38 | OrderQty | Y | Must match the original order's `38` (the quantity originally ordered, not the quantity remaining) |
+
+- Badly formatted or missing tags receive a session Reject (`35=3`), as for NewOrderSingle.
+- A well-formed cancel that can't be carried out receives an Order Cancel Reject (`35=9`).
+- A partially filled order is still live and can be cancelled.
+
+### 9 - Order Cancel Reject
+Direction: Outbound
+
+| Tag | Name | Required | Rule |
+|---|---|---|---|
+| 37 | OrderID | Y | Internal order ID of the order named by `41`, or `NONE` if unknown |
+| 11 | ClOrdID | Y | ClOrdID of the cancel request |
+| 41 | OrigClOrdID | Y | `41` from the cancel request |
+| 39 | OrdStatus | Y | Current status if the order is live: `0` = New, `1` = Partially filled. Otherwise `8` = Rejected |
+| 434 | CxlRejResponseTo | Y | Always `1` (Order Cancel Request) |
+| 102 | CxlRejReason | N | Always sent. Values below |
+| 58 | Text | N | Always sent. Human-readable reason |
+
+`102` values used by the exchange:
+
+| Value | Meaning | Used for |
+|---|---|---|
+| 0 | Too late to cancel | The order is no longer live (already filled or cancelled) |
+| 1 | Unknown order | No order with that `41` exists for this client. Also used for orders belonging to another client, so their existence isn't revealed |
+| 6 | Duplicate ClOrdID received | The cancel request's own `11` was already used |
+| 99 | Other | `54`, `55` or `38` don't match the original order |
+
+## Not yet supported
+- ExecutionReport (`35=8`). Until it's added:
+  - Orders are not acknowledged.
+  - Fills are not reported.
+  - Successful cancels are not confirmed.
+  - The unfilled remainder of a market order is discarded without notification.
+- Resend requests and sequence gap recovery (`2`, `4`, `43` PossDupFlag).
+- Order modification (`G`).
+- Time in force other than Day.
