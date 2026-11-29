@@ -60,6 +60,7 @@ final class FixSessionHandler extends ChannelInboundHandlerAdapter {
   static final byte[] TEXT_TEST_REQUEST_TIMEOUT = ascii("Test Request not answered");
   static final byte[] TEXT_BEGIN_STRING = ascii("BeginString must be FIX.4.4");
   static final byte[] TEXT_LOGOUT_ACKNOWLEDGED = ascii("Logout acknowledged");
+  static final byte[] TEXT_EXCHANGE_BUSY = ascii("Exchange busy");
 
   private final SessionRegistry registry;
   private final OrderSink orderSink;
@@ -279,10 +280,22 @@ final class FixSessionHandler extends ChannelInboundHandlerAdapter {
       }
       case FixMessage.MSG_TYPE_REJECT -> { } // logged only, no reply
       case FixMessage.MSG_TYPE_LOGOUT -> logoutAndClose(TEXT_LOGOUT_ACKNOWLEDGED);
-      case FixMessage.MSG_TYPE_NEW_ORDER_SINGLE -> orderSink.onNewOrderSingle(clientIndex, message);
-      case FixMessage.MSG_TYPE_ORDER_CANCEL_REQUEST -> orderSink.onOrderCancelRequest(clientIndex, message);
+      case FixMessage.MSG_TYPE_NEW_ORDER_SINGLE -> {
+        if (!orderSink.onNewOrderSingle(clientIndex, message)) rejectExchangeBusy();
+      }
+      case FixMessage.MSG_TYPE_ORDER_CANCEL_REQUEST -> {
+        if (!orderSink.onOrderCancelRequest(clientIndex, message)) rejectExchangeBusy();
+      }
       default -> { }
     }
+  }
+
+  // RoE Exchange busy: 373=99 with no 371. the session stays up, and the message has already counted for sequencing
+  private void rejectExchangeBusy() {
+    ByteBuf buffer = buffer();
+    encoder.encodeReject(buffer, clientIndex, nextOutboundSeqNum++, wallClock.getAsLong(),
+        message.msgSeqNum, FixMessage.NOT_SET, FixMessage.REJECT_OTHER, TEXT_EXCHANGE_BUSY);
+    send(buffer);
   }
 
   // after a deliberate Logout only the client's Logout matters. orders and cancels are not passed on

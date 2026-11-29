@@ -128,7 +128,7 @@ final class FixEncoder {
 
   // 9 - Order Cancel Reject. orderId NOT_SET writes 37=NONE, text null leaves out 58
   void encodeOrderCancelReject(ByteBuf out, int targetClientIndex, int msgSeqNum, long sendingTime,
-      int orderId, byte[] clOrdId, int clOrdIdLength, byte[] origClOrdId, int origClOrdIdLength,
+      int orderId, long clOrdId, long origClOrdId,
       byte ordStatus, int cxlRejReason, byte[] text) {
     int bodyStart = beginMessage(out, MSG_TYPE_ORDER_CANCEL_REJECT, targetClientIndex, msgSeqNum, sendingTime);
     if (orderId == FixMessage.NOT_SET) {
@@ -136,8 +136,8 @@ final class FixEncoder {
     } else {
       writeIntField(out, TAG_ORDER_ID, orderId);
     }
-    writeBytesField(out, TAG_CL_ORD_ID, clOrdId, clOrdIdLength);
-    writeBytesField(out, TAG_ORIG_CL_ORD_ID, origClOrdId, origClOrdIdLength);
+    writeIntField(out, TAG_CL_ORD_ID, clOrdId);
+    writeIntField(out, TAG_ORIG_CL_ORD_ID, origClOrdId);
     writeCharField(out, TAG_ORD_STATUS, ordStatus);
     writeCharField(out, TAG_CXL_REJ_RESPONSE_TO, CXL_REJ_RESPONSE_TO_ORDER_CANCEL_REQUEST);
     writeIntField(out, TAG_CXL_REJ_REASON, cxlRejReason);

@@ -22,9 +22,9 @@ final class FixParserTest {
   private static final String TEST_REQUEST = "35=1|" + HEADER + "112=TEST1|";
   private static final String REJECT = "35=3|" + HEADER + "45=5|371=44|373=6|58=bad price|";
   private static final String LOGOUT = "35=5|" + HEADER + "58=bye|";
-  private static final String LIMIT_ORDER = "35=D|" + HEADER + "11=ORD1|55=AAPL|54=1|60=20261128-09:30:01.250|38=100|40=2|44=10.50|59=0|";
-  private static final String MARKET_ORDER = "35=D|" + HEADER + "11=ORD2|55=AAPL|54=2|60=20261128-09:30:01.250|38=50|40=1|";
-  private static final String CANCEL = "35=F|" + HEADER + "41=ORD1|11=ORD3|55=AAPL|54=1|60=20261128-09:30:01.250|38=100|";
+  private static final String LIMIT_ORDER = "35=D|" + HEADER + "11=1001|55=AAPL|54=1|60=20261128-09:30:01.250|38=100|40=2|44=10.50|59=0|";
+  private static final String MARKET_ORDER = "35=D|" + HEADER + "11=1002|55=AAPL|54=2|60=20261128-09:30:01.250|38=50|40=1|";
+  private static final String CANCEL = "35=F|" + HEADER + "41=1001|11=1003|55=AAPL|54=1|60=20261128-09:30:01.250|38=100|";
 
   private FixParser parser;
   private FixMessage message;
@@ -187,7 +187,7 @@ final class FixParserTest {
     parse(LIMIT_ORDER);
     assertValid();
     assertEquals(FixMessage.MSG_TYPE_NEW_ORDER_SINGLE, message.msgType);
-    assertEquals("ORD1", ascii(message.clOrdId, message.clOrdIdLength));
+    assertEquals(1001L, message.clOrdId);
     assertEquals(FixMessage.SYMBOL_AAPL, message.symbolId);
     assertEquals(true, message.isBuy);
     assertEquals(epochMillis("2026-11-28T09:30:01.250Z"), message.transactTime);
@@ -219,8 +219,8 @@ final class FixParserTest {
     parse(CANCEL);
     assertValid();
     assertEquals(FixMessage.MSG_TYPE_ORDER_CANCEL_REQUEST, message.msgType);
-    assertEquals("ORD1", ascii(message.origClOrdId, message.origClOrdIdLength));
-    assertEquals("ORD3", ascii(message.clOrdId, message.clOrdIdLength));
+    assertEquals(1001L, message.origClOrdId);
+    assertEquals(1003L, message.clOrdId);
     assertEquals(FixMessage.SYMBOL_AAPL, message.symbolId);
     assertEquals(true, message.isBuy);
     assertEquals(100, message.quantity);
@@ -228,7 +228,7 @@ final class FixParserTest {
 
   @Test
   void parse_FieldsInAnyOrder_Success() {
-    parse("35=D|38=100|44=10.50|11=ORD1|34=2|55=AAPL|52=20261128-09:30:01.000|54=1|49=CLIENT1|40=2|60=20261128-09:30:01.250|56=EXCH|");
+    parse("35=D|38=100|44=10.50|11=1001|34=2|55=AAPL|52=20261128-09:30:01.000|54=1|49=CLIENT1|40=2|60=20261128-09:30:01.250|56=EXCH|");
     assertValid();
     assertEquals(2, message.msgSeqNum);
     assertEquals(1050, message.priceTicks);
@@ -239,7 +239,7 @@ final class FixParserTest {
     parse(LIMIT_ORDER);
     parse(HEARTBEAT);
     assertValid();
-    assertEquals(0, message.clOrdIdLength);
+    assertEquals(FixMessage.NOT_SET, message.clOrdId);
     assertEquals(FixMessage.NOT_SET, message.quantity);
     assertEquals(FixMessage.NOT_SET, message.priceTicks);
     assertRejected(replace(LIMIT_ORDER, 44, "0.00"), FixMessage.REJECT_VALUE_INCORRECT, 44);
@@ -407,7 +407,7 @@ final class FixParserTest {
     parse(LOGON + "44=abc|44=def|11=" + "x".repeat(50) + "|");
     assertValid();
     assertEquals(FixMessage.NOT_SET, message.priceTicks);
-    assertEquals(0, message.clOrdIdLength);
+    assertEquals(FixMessage.NOT_SET, message.clOrdId);
   }
 
   @Test
@@ -436,7 +436,7 @@ final class FixParserTest {
   // first error wins and header fields after it are still captured
   @Test
   void parse_SeveralErrors_FirstReportedAndHeaderStillParsed() {
-    parse("35=D|49=CLIENT7|56=EXCH|44=10.5|38=0|55=MSFT|11=ORD1|54=1|60=20261128-09:30:01.250|40=2|52=20261128-09:30:01.000|34=9|");
+    parse("35=D|49=CLIENT7|56=EXCH|44=10.5|38=0|55=MSFT|11=1001|54=1|60=20261128-09:30:01.250|40=2|52=20261128-09:30:01.000|34=9|");
     assertRejected(FixMessage.REJECT_INCORRECT_DATA_FORMAT, 44);
     assertEquals(9, message.msgSeqNum);
     assertEquals(7, message.senderClientIndex);
@@ -549,39 +549,76 @@ final class FixParserTest {
     }
   }
 
-  // identifiers
+  // identifiers (112 only)
 
   @Test
   void parse_IdentifierMaximumLength_Success() {
     String id = "A".repeat(FixMessage.MAX_ID_LENGTH);
-    parse(replace(CANCEL, 41, id));
+    parse(replace(TEST_REQUEST, 112, id));
     assertValid();
-    assertEquals(id, ascii(message.origClOrdId, message.origClOrdIdLength));
+    assertEquals(id, ascii(message.testReqId, message.testReqIdLength));
   }
 
   @Test
   void parse_InvalidIdentifiers_Rejected() {
-    Object[][] cases = {
-      {LIMIT_ORDER, 11, "A".repeat(FixMessage.MAX_ID_LENGTH + 1)},
-      {LIMIT_ORDER, 11, "ORD\u007F"},
-      {LIMIT_ORDER, 11, "ORD\u0002"},
-      {LIMIT_ORDER, 11, "ORDé"},
-      {CANCEL, 41, "A".repeat(FixMessage.MAX_ID_LENGTH + 1)},
-      {TEST_REQUEST, 112, "A".repeat(FixMessage.MAX_ID_LENGTH + 1)}
-    };
-    for (Object[] testCase : cases) {
-      String label = testCase[1] + "=" + testCase[2];
-      parse(replace((String) testCase[0], (int) testCase[1], (String) testCase[2]));
-      assertEquals(FixMessage.REJECT_VALUE_INCORRECT, message.rejectReason, label);
-      assertEquals((int) testCase[1], message.rejectTag, label);
+    String[] invalid = {"A".repeat(FixMessage.MAX_ID_LENGTH + 1), "TEST\u007F", "TEST\u0002", "TESTé"};
+    for (String id : invalid) {
+      parse(replace(TEST_REQUEST, 112, id));
+      assertEquals(FixMessage.REJECT_VALUE_INCORRECT, message.rejectReason, id);
+      assertEquals(112, message.rejectTag, id);
     }
   }
 
   @Test
   void parse_IdentifierWithSpaces_Success() {
-    parse(replace(LIMIT_ORDER, 11, "ORD 1"));
+    parse(replace(TEST_REQUEST, 112, "TEST 1"));
     assertValid();
-    assertEquals("ORD 1", ascii(message.clOrdId, message.clOrdIdLength));
+    assertEquals("TEST 1", ascii(message.testReqId, message.testReqIdLength));
+  }
+
+  // ClOrdIDs (11 and 41): a positive number of 1 to 18 digits
+
+  @Test
+  void parse_ValidClOrdIds_Success() {
+    String[][] cases = {{"1", "1"}, {"1001", "1001"}, {"007", "7"}, {"999999999999999999", "999999999999999999"}, {"000000000000000001", "1"}};
+    for (String[] testCase : cases) {
+      long expected = Long.parseLong(testCase[1]);
+      parse(replace(LIMIT_ORDER, 11, testCase[0]));
+      assertValid();
+      assertEquals(expected, message.clOrdId, testCase[0]);
+      parse(replace(CANCEL, 41, testCase[0]));
+      assertValid();
+      assertEquals(expected, message.origClOrdId, testCase[0]);
+    }
+  }
+
+  @Test
+  void parse_ClOrdIdIncorrectFormat_Rejected() {
+    String[] invalid = {"ORD1", "1a", "-1", "+1", "1.0", " 1", "1 ", "1e3", "1".repeat(25) + "x"};
+    for (String clOrdId : invalid) {
+      assertClOrdIdRejected(clOrdId, FixMessage.REJECT_INCORRECT_DATA_FORMAT);
+    }
+  }
+
+  @Test
+  void parse_ClOrdIdOutOfRange_Rejected() {
+    String[] invalid = {"0", "000", "1000000000000000000", "0000000000000000001", "9".repeat(25)};
+    for (String clOrdId : invalid) {
+      assertClOrdIdRejected(clOrdId, FixMessage.REJECT_VALUE_INCORRECT);
+    }
+  }
+
+  // checks the same value in 11 on a new order, and in 41 and 11 on a cancel
+  private void assertClOrdIdRejected(String clOrdId, int expectedReason) {
+    Object[][] cases = {{LIMIT_ORDER, 11}, {CANCEL, 41}, {CANCEL, 11}};
+    for (Object[] testCase : cases) {
+      String label = testCase[1] + "=" + clOrdId;
+      parse(replace((String) testCase[0], (int) testCase[1], clOrdId));
+      assertEquals(expectedReason, message.rejectReason, label);
+      assertEquals((int) testCase[1], message.rejectTag, label);
+      assertEquals("ClOrdID must be a positive number of 1 to 18 digits",
+          new String(message.rejectText, StandardCharsets.US_ASCII), label);
+    }
   }
 
   // timestamps

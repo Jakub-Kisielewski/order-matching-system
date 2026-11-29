@@ -57,7 +57,8 @@ Header violations:
 | Qty | Positive whole number, digits only. Maximum `2147483647` | `100` |
 | UTCTimestamp | `YYYYMMDD-HH:MM:SS` or `YYYYMMDD-HH:MM:SS.sss`, UTC. Outbound always includes milliseconds | `20261128-09:30:00.000` |
 | char | Single character | `1` |
-| Identifier | 1 to 20 bytes of printable ASCII. Used by `11` ClOrdID, `41` OrigClOrdID and `112` TestReqID | `ORD1` |
+| ClOrdID | Positive whole number, digits only, 1 to 18 digits. Used by `11` ClOrdID and `41` OrigClOrdID | `1001` |
+| Identifier | 1 to 20 bytes of printable ASCII. Used by `112` TestReqID | `TEST1` |
 | Text | Free text. Inbound `58` longer than 128 bytes is truncated to 128 bytes for logging and is not rejected | `Logging out` |
 
 Prices are converted to an integer number of ticks internally (tick size 0.01, so `10.50` → `1050`). Because every price must have exactly 2 decimal places, every valid price is on a tick.
@@ -65,6 +66,8 @@ Prices are converted to an integer number of ticks internally (tick size 0.01, s
 The Price and Qty maximums are the largest values the engine can store (a 32-bit signed integer, in ticks for prices). Larger values receive a session Reject with `373=5`.
 
 An Identifier that is longer than 20 bytes, or contains a byte outside printable ASCII (`0x20`–`0x7E`), receives a session Reject with `373=5`.
+
+A ClOrdID that contains a non-digit receives a session Reject with `373=6`. One with more than 18 digits, or equal to 0, receives a session Reject with `373=5`. ClOrdIDs are compared as numbers, so `007` is the same ClOrdID as `7`.
 
 ## Supported CompIDs
 - `EXCH` = exchange
@@ -103,10 +106,23 @@ Multiple clients may be connected at the same time. Each CompID may have at most
 - While waiting for that reply, the exchange ignores every inbound message except the client's Logout. Orders and cancels received in that time are not passed to the engine.
 - **Unknown client.** When the exchange would send a Logout but doesn't know which client it's talking to (before a successful Logon, with `49` missing or not a client CompID), it closes the connection without sending anything.
 
+## Exchange busy
+- The exchange queues orders and cancels internally before matching them. If that queue is full when a NewOrderSingle (`D`) or Order Cancel Request (`F`) arrives, the message receives a session Reject with `373=99` (Other) and `58=Exchange busy`. `371` is not sent.
+- The session stays logged on, and the Reject counts for sequence numbering like any other.
+- The rejected message never reached the engine, so its ClOrdID is not used up. The client may send the same order again, with the same ClOrdID and a new MsgSeqNum, as long as it hasn't sent a message with a greater ClOrdID since (see Order identifiers).
+
+## Capacity limits
+- The order book holds at most 1,000,000 resting orders across all clients, and at most 100,000 price levels across both sides.
+- Both limits are checked before any matching. A NewOrderSingle is rejected, without trading, if the book has no room for one more order, or if it is a limit order whose price has no existing level on its own side and no free price level is left. This applies even if the order would have matched in full.
+- The rejection is a session Reject with `373=99` (Other) and `58=Order book full`. `371` is not sent. The order reached the engine, so its ClOrdID is used up.
+- Order Cancel Requests are never rejected for capacity.
+
 ## Order identifiers
-- `11` ClOrdID is chosen by the client. It must be unique per client CompID for the whole trading day (the lifetime of the exchange process), not just per session. This means a client that reconnects mid-day cannot reuse the ClOrdID of an order it sent earlier.
+- `11` ClOrdID is chosen by the client and is a number (see Data formats). Each ClOrdID a client sends must be greater than every ClOrdID that client has sent before during the trading day (the lifetime of the exchange process), across all of its sessions. Gaps are allowed: `1`, `2`, `5`, `9` is a valid sequence.
+- New orders and cancel requests share one sequence. A cancel request needs its own ClOrdID, greater than the previous one, and it uses that ClOrdID up even though a cancel isn't an order.
+- A ClOrdID is used up once its message reaches the engine, whatever happens next: it stays used after the order rests, fills, is cancelled or is rejected for the book being full, and after the cancel succeeds or is rejected. A message rejected before it reaches the engine (a session Reject for its content, or Exchange busy) doesn't use up its ClOrdID.
+- Because ClOrdIDs only go up, a ClOrdID that isn't greater than the client's previous one is treated as a duplicate. A NewOrderSingle gets a session Reject with `373=99`. An Order Cancel Request gets an Order Cancel Reject with `102=6`.
 - ClOrdIDs are namespaced per client, so two different clients may use the same ClOrdID.
-- Cancel requests need their own new, unique ClOrdID.
 - `37` OrderID is the exchange's internal integer order ID.
 
 ## Message definitions
@@ -155,11 +171,11 @@ Sent by the exchange when an inbound message is well framed but can't be accepte
 | 0 | Invalid tag number | Malformed field: no `=`, an empty tag, or a non-digit in the tag |
 | 1 | Required tag missing | A required tag is absent |
 | 4 | Tag specified without a value | e.g. `44=` |
-| 5 | Value is incorrect (out of range) for this tag | Unsupported values, e.g. `55` not `AAPL`, `59` not `0`, quantity `0`, `44` present on a market order, Price or Qty above the maximum, Identifier too long |
-| 6 | Incorrect data format for value | Value can't be parsed, e.g. `44=10.5`, `38=abc`, bad timestamp |
+| 5 | Value is incorrect (out of range) for this tag | Unsupported values, e.g. `55` not `AAPL`, `59` not `0`, quantity `0`, `44` present on a market order, Price or Qty above the maximum, Identifier too long, ClOrdID `0` or longer than 18 digits |
+| 6 | Incorrect data format for value | Value can't be parsed, e.g. `44=10.5`, `38=abc`, bad timestamp, a ClOrdID with a non-digit |
 | 11 | Invalid MsgType | MsgType not in the supported list |
 | 13 | Tag appears more than once | Duplicate tag in one message |
-| 99 | Other | Duplicate ClOrdID on a NewOrderSingle |
+| 99 | Other | On a NewOrderSingle: ClOrdID not greater than the client's previous one (see Order identifiers), exchange busy (see Exchange busy), or order book full (see Capacity limits). Exchange busy also applies to Order Cancel Requests |
 
 A rejected message still counts for sequence numbering: the expected inbound `34` is incremented.
 
@@ -175,7 +191,7 @@ Direction: Inbound
 
 | Tag | Name | Required | Rule |
 |---|---|---|---|
-| 11 | ClOrdID | Y | Identifier. Unique per client for the trading day. A duplicate gets a session Reject with `373=99` |
+| 11 | ClOrdID | Y | ClOrdID format. Must be greater than every ClOrdID this client has sent during the trading day (see Order identifiers), otherwise a session Reject with `373=99` |
 | 55 | Symbol | Y | Only `AAPL` |
 | 54 | Side | Y | `1` = Buy, `2` = Sell |
 | 60 | TransactTime | Y | UTCTimestamp |
@@ -191,8 +207,8 @@ Direction: Inbound
 
 | Tag | Name | Required | Rule |
 |---|---|---|---|
-| 41 | OrigClOrdID | Y | Identifier. ClOrdID of the order to cancel. Must name a live (resting) order belonging to the same client |
-| 11 | ClOrdID | Y | Identifier. New ClOrdID for this cancel request. Unique per client for the trading day |
+| 41 | OrigClOrdID | Y | ClOrdID format. ClOrdID of the order to cancel. Must name a live (resting) order belonging to the same client |
+| 11 | ClOrdID | Y | ClOrdID format. New ClOrdID for this cancel request. Must be greater than every ClOrdID this client has sent during the trading day, otherwise an Order Cancel Reject with `102=6` |
 | 55 | Symbol | Y | Must match the original order |
 | 54 | Side | Y | Must match the original order |
 | 60 | TransactTime | Y | UTCTimestamp |
@@ -221,7 +237,7 @@ Direction: Outbound
 |---|---|---|
 | 0 | Too late to cancel | The order is no longer live (already filled or cancelled) |
 | 1 | Unknown order | No order with that `41` exists for this client. Also used for orders belonging to another client, so their existence isn't revealed |
-| 6 | Duplicate ClOrdID received | The cancel request's own `11` was already used |
+| 6 | Duplicate ClOrdID received | The cancel request's own `11` isn't greater than the client's previous ClOrdID |
 | 99 | Other | `54`, `55` or `38` don't match the original order |
 
 ## Not yet supported
@@ -233,3 +249,4 @@ Direction: Outbound
 - Resend requests and sequence gap recovery (`2`, `4`, `43` PossDupFlag).
 - Order modification (`G`).
 - Time in force other than Day.
+- Per-client message rate limits.

@@ -73,7 +73,7 @@ final class FixSessionHandlerTest {
   }
 
   private static String limitOrder(int seq) {
-    return "35=D|" + header(seq) + "11=ORD1|55=AAPL|54=1|60=20261128-09:30:00.000|38=100|40=2|44=10.50|";
+    return "35=D|" + header(seq) + "11=1001|55=AAPL|54=1|60=20261128-09:30:00.000|38=100|40=2|44=10.50|";
   }
 
   private static void send(EmbeddedChannel target, String body) {
@@ -153,23 +153,25 @@ final class FixSessionHandlerTest {
     return channel.pipeline().get(FixSessionHandler.class);
   }
 
+  // records accepted messages. set busy to make it refuse them, as a full ring buffer would
   private static final class RecordingOrderSink implements OrderSink {
     final List<String> received = new ArrayList<>();
+    boolean busy;
 
     @Override
-    public void onNewOrderSingle(int clientIndex, FixMessage message) {
-      received.add("D client=" + clientIndex + " clOrdId=" + ascii(message.clOrdId, message.clOrdIdLength)
+    public boolean onNewOrderSingle(int clientIndex, FixMessage message) {
+      if (busy) return false;
+      received.add("D client=" + clientIndex + " clOrdId=" + message.clOrdId
           + " buy=" + message.isBuy + " qty=" + message.quantity + " priceTicks=" + message.priceTicks);
+      return true;
     }
 
     @Override
-    public void onOrderCancelRequest(int clientIndex, FixMessage message) {
-      received.add("F client=" + clientIndex + " clOrdId=" + ascii(message.clOrdId, message.clOrdIdLength)
-          + " origClOrdId=" + ascii(message.origClOrdId, message.origClOrdIdLength) + " qty=" + message.quantity);
-    }
-
-    private static String ascii(byte[] bytes, int length) {
-      return new String(bytes, 0, length, StandardCharsets.US_ASCII);
+    public boolean onOrderCancelRequest(int clientIndex, FixMessage message) {
+      if (busy) return false;
+      received.add("F client=" + clientIndex + " clOrdId=" + message.clOrdId
+          + " origClOrdId=" + message.origClOrdId + " qty=" + message.quantity);
+      return true;
     }
   }
 
@@ -488,15 +490,15 @@ final class FixSessionHandlerTest {
     logOn();
     send(limitOrder(2));
     assertNothingSent();
-    assertEquals(List.of("D client=1 clOrdId=ORD1 buy=true qty=100 priceTicks=1050"), orderSink.received);
+    assertEquals(List.of("D client=1 clOrdId=1001 buy=true qty=100 priceTicks=1050"), orderSink.received);
   }
 
   @Test
   void orders_OrderCancelRequest_Forwarded() {
     logOn();
-    send("35=F|" + header(2) + "41=ORD1|11=ORD2|55=AAPL|54=1|60=20261128-09:30:00.000|38=100|");
+    send("35=F|" + header(2) + "41=1001|11=1002|55=AAPL|54=1|60=20261128-09:30:00.000|38=100|");
     assertNothingSent();
-    assertEquals(List.of("F client=1 clOrdId=ORD2 origClOrdId=ORD1 qty=100"), orderSink.received);
+    assertEquals(List.of("F client=1 clOrdId=1002 origClOrdId=1001 qty=100"), orderSink.received);
   }
 
   @Test
@@ -508,8 +510,56 @@ final class FixSessionHandlerTest {
     send(limitOrder(2));
     send(second, limitOrder(2).replace("49=CLIENT1", "49=CLIENT9"));
     assertEquals(List.of(
-      "D client=1 clOrdId=ORD1 buy=true qty=100 priceTicks=1050",
-      "D client=9 clOrdId=ORD1 buy=true qty=100 priceTicks=1050"), orderSink.received);
+      "D client=1 clOrdId=1001 buy=true qty=100 priceTicks=1050",
+      "D client=9 clOrdId=1001 buy=true qty=100 priceTicks=1050"), orderSink.received);
+  }
+
+  // RoE Exchange busy: a session Reject with 373=99, no 371, and the session stays up
+  @Test
+  void orders_ExchangeBusy_NewOrderRejected() {
+    logOn();
+    orderSink.busy = true;
+    send(limitOrder(2));
+    Map<Integer, String> fields = nextOutbound();
+    assertEquals("3", fields.get(35));
+    assertEquals("2", fields.get(34));
+    assertEquals("2", fields.get(45));
+    assertEquals("99", fields.get(373));
+    assertEquals(null, fields.get(371));
+    assertEquals("Exchange busy", fields.get(58));
+    assertEquals(0, orderSink.received.size());
+    assertOpen();
+
+    // the busy message still counted for sequencing, and the same ClOrdID can be sent again
+    orderSink.busy = false;
+    send(limitOrder(3));
+    assertNothingSent();
+    assertEquals(List.of("D client=1 clOrdId=1001 buy=true qty=100 priceTicks=1050"), orderSink.received);
+  }
+
+  @Test
+  void orders_ExchangeBusy_CancelRejected() {
+    logOn();
+    orderSink.busy = true;
+    send("35=F|" + header(2) + "41=1001|11=1002|55=AAPL|54=1|60=20261128-09:30:00.000|38=100|");
+    Map<Integer, String> fields = nextOutbound();
+    assertEquals("3", fields.get(35));
+    assertEquals("2", fields.get(45));
+    assertEquals("99", fields.get(373));
+    assertEquals("Exchange busy", fields.get(58));
+    assertOpen();
+  }
+
+  // a message the parser rejects never reaches the sink, so it can't be reported as busy
+  @Test
+  void orders_ExchangeBusy_InvalidOrderStillGetsItsOwnReject() {
+    logOn();
+    orderSink.busy = true;
+    send(limitOrder(2).replace("11=1001", "11=ORD1"));
+    Map<Integer, String> fields = nextOutbound();
+    assertEquals("6", fields.get(373));
+    assertEquals("11", fields.get(371));
+    assertNothingSent();
   }
 
   // heartbeats and test requests

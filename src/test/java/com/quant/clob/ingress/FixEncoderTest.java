@@ -156,28 +156,24 @@ final class FixEncoderTest {
 
   @Test
   void encodeOrderCancelReject_Success() {
-    encoder.encodeOrderCancelReject(out, CLIENT, SEQ, TIME, 1001, bytes("ORD3"), 4, bytes("ORD1"), 4,
+    encoder.encodeOrderCancelReject(out, CLIENT, SEQ, TIME, 1001, 503, 501,
       FixEncoder.ORD_STATUS_PARTIALLY_FILLED, FixEncoder.CXL_REJ_REASON_OTHER, bytes("Side does not match"));
-    assertEncoded("35=9|" + HEADER + "37=1001|11=ORD3|41=ORD1|39=1|434=1|102=99|58=Side does not match|");
+    assertEncoded("35=9|" + HEADER + "37=1001|11=503|41=501|39=1|434=1|102=99|58=Side does not match|");
   }
 
   @Test
   void encodeOrderCancelReject_UnknownOrder_Success() {
-    encoder.encodeOrderCancelReject(out, CLIENT, SEQ, TIME, FixMessage.NOT_SET, bytes("ORD3"), 4, bytes("ORD9"), 4,
+    encoder.encodeOrderCancelReject(out, CLIENT, SEQ, TIME, FixMessage.NOT_SET, 503, 509,
       FixEncoder.ORD_STATUS_REJECTED, FixEncoder.CXL_REJ_REASON_UNKNOWN_ORDER, null);
-    assertEncoded("35=9|" + HEADER + "37=NONE|11=ORD3|41=ORD9|39=8|434=1|102=1|");
+    assertEncoded("35=9|" + HEADER + "37=NONE|11=503|41=509|39=8|434=1|102=1|");
   }
 
-  // only the given length of an id slot is written, not the whole array
+  // ClOrdIDs are written as plain digits: the largest possible value, and the smallest
   @Test
-  void encodeOrderCancelReject_IdSlotsLongerThanId_Success() {
-    byte[] clOrdId = new byte[FixMessage.MAX_ID_LENGTH];
-    byte[] origClOrdId = new byte[FixMessage.MAX_ID_LENGTH];
-    System.arraycopy(bytes("ORD3"), 0, clOrdId, 0, 4);
-    System.arraycopy(bytes("ORD1"), 0, origClOrdId, 0, 4);
-    encoder.encodeOrderCancelReject(out, CLIENT, SEQ, TIME, 1001, clOrdId, 4, origClOrdId, 4,
+  void encodeOrderCancelReject_ClOrdIdLimits_Success() {
+    encoder.encodeOrderCancelReject(out, CLIENT, SEQ, TIME, 1001, 999_999_999_999_999_999L, 1,
       FixEncoder.ORD_STATUS_NEW, FixEncoder.CXL_REJ_REASON_TOO_LATE_TO_CANCEL, null);
-    assertEncoded("35=9|" + HEADER + "37=1001|11=ORD3|41=ORD1|39=0|434=1|102=0|");
+    assertEncoded("35=9|" + HEADER + "37=1001|11=999999999999999999|41=1|39=0|434=1|102=0|");
   }
 
   // header
@@ -280,10 +276,10 @@ final class FixEncoderTest {
   // the biggest message the encoder can produce still fits in MAX_ENCODED_LENGTH
   @Test
   void encodeOrderCancelReject_LargestMessage_FitsInMaximumLength() {
-    String id = "A".repeat(FixMessage.MAX_ID_LENGTH);
+    String id = "9".repeat(FixMessage.MAX_CL_ORD_ID_DIGITS);
     String text = "z".repeat(FixMessage.MAX_TEXT_LENGTH);
     encoder.encodeOrderCancelReject(out, 100, Integer.MAX_VALUE, epochMillis("9999-12-31T23:59:59.999Z"),
-      Integer.MAX_VALUE, bytes(id), id.length(), bytes(id), id.length(), FixEncoder.ORD_STATUS_REJECTED, Integer.MAX_VALUE, bytes(text));
+      Integer.MAX_VALUE, Long.parseLong(id), Long.parseLong(id), FixEncoder.ORD_STATUS_REJECTED, Integer.MAX_VALUE, bytes(text));
     assertEncoded("35=9|49=EXCH|56=CLIENT100|34=2147483647|52=99991231-23:59:59.999|37=2147483647|11=" + id + "|41=" + id
       + "|39=8|434=1|102=2147483647|58=" + text + "|");
     assertEquals(FixEncoder.MAX_ENCODED_LENGTH, out.capacity());
@@ -323,7 +319,7 @@ final class FixEncoderTest {
     encoder.encodeLogout(out, CLIENT, SEQ, TIME, bytes("bye"));
     assertEquals(encoded(), frameEncoded());
     out.clear();
-    encoder.encodeOrderCancelReject(out, CLIENT, SEQ, TIME, 1001, bytes("ORD3"), 4, bytes("ORD1"), 4,
+    encoder.encodeOrderCancelReject(out, CLIENT, SEQ, TIME, 1001, 503, 501,
       FixEncoder.ORD_STATUS_NEW, FixEncoder.CXL_REJ_REASON_DUPLICATE_CL_ORD_ID, bytes("Duplicate ClOrdID"));
     assertEquals(encoded(), frameEncoded());
   }
@@ -424,7 +420,7 @@ final class FixEncoderTest {
     out.clear();
     encoder.encodeLogout(out, CLIENT, seq, time, text);
     out.clear();
-    encoder.encodeOrderCancelReject(out, CLIENT, seq, time, seq, id, id.length, id, id.length,
+    encoder.encodeOrderCancelReject(out, CLIENT, seq, time, seq, seq + 1L, seq,
       FixEncoder.ORD_STATUS_NEW, FixEncoder.CXL_REJ_REASON_UNKNOWN_ORDER, text);
   }
 }

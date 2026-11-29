@@ -32,7 +32,7 @@ final class FixServerTest {
 
   private RecordingOrderSink orderSink;
   private FixServer server;
-  private final List<TestClient> clients = new CopyOnWriteArrayList<>();
+  private final List<FixTestClient> clients = new CopyOnWriteArrayList<>();
 
   @BeforeEach
   void setup() throws InterruptedException {
@@ -42,7 +42,7 @@ final class FixServerTest {
 
   @AfterEach
   void tearDown() {
-    for (TestClient client : clients) {
+    for (FixTestClient client : clients) {
       client.close();
     }
     server.stop(Duration.ZERO);
@@ -56,12 +56,12 @@ final class FixServerTest {
     return newServer;
   }
 
-  private TestClient connect() throws IOException {
+  private FixTestClient connect() throws IOException {
     return connect(server);
   }
 
-  private TestClient connect(FixServer target) throws IOException {
-    TestClient client = new TestClient(target.port());
+  private FixTestClient connect(FixServer target) throws IOException {
+    FixTestClient client = new FixTestClient(target.port());
     clients.add(client);
     return client;
   }
@@ -107,79 +107,20 @@ final class FixServerTest {
     }
   }
 
-  // blocking FIX client over a plain socket. reads use a timeout so a broken test fails instead of hanging
-  private static final class TestClient implements AutoCloseable {
-    private final Socket socket;
-    private final InputStream in;
-    private final OutputStream out;
-
-    TestClient(int port) throws IOException {
-      socket = new Socket("127.0.0.1", port);
-      socket.setSoTimeout(TIMEOUT_MILLIS);
-      socket.setTcpNoDelay(true);
-      in = socket.getInputStream();
-      out = socket.getOutputStream();
-    }
-
-    void send(String body) throws IOException {
-      out.write(fix(build(body)));
-      out.flush();
-    }
-
-    void logOn(String senderCompId) throws IOException {
-      send(logon(senderCompId));
-      String reply = read();
-      assertEquals("A", field(reply, 35), "expected a Logon reply, got " + reply);
-    }
-
-    // next whole message with SOH shown as |, or null if the server closed the connection
-    String read() throws IOException {
-      StringBuilder header = new StringBuilder();
-      int separators = 0;
-      while (separators < 2) { // "8=FIX.4.4|9=<n>|"
-        int b = in.read();
-        if (b == -1) {
-          if (header.length() == 0) return null;
-          throw new IOException("connection closed mid message: " + header);
-        }
-        if (b == 0x01) separators++;
-        header.append((char) b);
-      }
-      String headerText = header.toString().replace('\u0001', '|');
-      int bodyLength = Integer.parseInt(headerText.substring(headerText.indexOf("9=") + 2, headerText.length() - 1));
-      byte[] rest = in.readNBytes(bodyLength + 7); // body plus "10=nnn|"
-      String message = headerText + new String(rest, StandardCharsets.ISO_8859_1).replace('\u0001', '|');
-      assertEquals(build(message.substring(headerText.length(), message.lastIndexOf("10="))), message, "BodyLength or CheckSum wrong");
-      return message;
-    }
-
-    void assertClosedByServer() throws IOException {
-      assertEquals(null, read(), "expected the server to close the connection");
-    }
-
-    @Override
-    public void close() {
-      try {
-        socket.close();
-      } catch (IOException e) {
-        // already closed
-      }
-    }
-  }
-
   // called on the server's worker thread, read on the test thread
   private static final class RecordingOrderSink implements OrderSink {
     final List<String> received = new CopyOnWriteArrayList<>();
 
     @Override
-    public void onNewOrderSingle(int clientIndex, FixMessage message) {
-      received.add("D client=" + clientIndex + " clOrdId=" + new String(message.clOrdId, 0, message.clOrdIdLength, StandardCharsets.US_ASCII)
-          + " thread=" + Thread.currentThread().getName());
+    public boolean onNewOrderSingle(int clientIndex, FixMessage message) {
+      received.add("D client=" + clientIndex + " clOrdId=" + message.clOrdId + " thread=" + Thread.currentThread().getName());
+      return true;
     }
 
     @Override
-    public void onOrderCancelRequest(int clientIndex, FixMessage message) {
+    public boolean onOrderCancelRequest(int clientIndex, FixMessage message) {
       received.add("F client=" + clientIndex);
+      return true;
     }
   }
 
@@ -213,7 +154,7 @@ final class FixServerTest {
 
   @Test
   void logon_OverTcp_LogonReply() throws IOException {
-    TestClient client = connect();
+    FixTestClient client = connect();
     client.send(logon("CLIENT1"));
     String reply = client.read();
     assertEquals("A", field(reply, 35));
@@ -248,38 +189,38 @@ final class FixServerTest {
   // every connection is served by the single worker thread, so the sink always sees one thread
   @Test
   void orders_TwoClients_ForwardedFromOneThread() throws IOException, InterruptedException {
-    TestClient first = connect();
-    TestClient second = connect();
+    FixTestClient first = connect();
+    FixTestClient second = connect();
     first.logOn("CLIENT1");
     second.logOn("CLIENT2");
-    first.send(limitOrder("CLIENT1", 2, "A1"));
-    second.send(limitOrder("CLIENT2", 2, "B1"));
-    first.send(limitOrder("CLIENT1", 3, "A2"));
+    first.send(limitOrder("CLIENT1", 2, "101"));
+    second.send(limitOrder("CLIENT2", 2, "201"));
+    first.send(limitOrder("CLIENT1", 3, "102"));
     awaitTrue("three orders", () -> orderSink.received.size() == 3);
 
     List<String> received = orderSink.received;
-    assertEquals(true, received.stream().anyMatch(r -> r.startsWith("D client=1 clOrdId=A1 ")), received.toString());
-    assertEquals(true, received.stream().anyMatch(r -> r.startsWith("D client=2 clOrdId=B1 ")), received.toString());
-    assertEquals(true, received.stream().anyMatch(r -> r.startsWith("D client=1 clOrdId=A2 ")), received.toString());
+    assertEquals(true, received.stream().anyMatch(r -> r.startsWith("D client=1 clOrdId=101 ")), received.toString());
+    assertEquals(true, received.stream().anyMatch(r -> r.startsWith("D client=2 clOrdId=201 ")), received.toString());
+    assertEquals(true, received.stream().anyMatch(r -> r.startsWith("D client=1 clOrdId=102 ")), received.toString());
     assertEquals(1, received.stream().map(r -> r.substring(r.indexOf("thread="))).distinct().count(), received.toString());
   }
 
   @Test
   void orders_FromOneClient_ForwardedInOrder() throws IOException, InterruptedException {
-    TestClient client = connect();
+    FixTestClient client = connect();
     client.logOn("CLIENT1");
     for (int i = 0; i < 50; i++) {
-      client.send(limitOrder("CLIENT1", i + 2, "O" + i));
+      client.send(limitOrder("CLIENT1", i + 2, String.valueOf(1000 + i)));
     }
     awaitTrue("fifty orders", () -> orderSink.received.size() == 50);
     for (int i = 0; i < 50; i++) {
-      assertEquals(true, orderSink.received.get(i).startsWith("D client=1 clOrdId=O" + i + " "), orderSink.received.get(i));
+      assertEquals(true, orderSink.received.get(i).startsWith("D client=1 clOrdId=" + (1000 + i) + " "), orderSink.received.get(i));
     }
   }
 
   @Test
   void connection_ClientDisconnectsAbruptly_CompIdFreeAgain() throws IOException, InterruptedException {
-    TestClient first = connect();
+    FixTestClient first = connect();
     first.logOn("CLIENT1");
     first.close();
     awaitTrue("registry slot freed", () -> !server.registry().isLoggedOn(1));
@@ -289,7 +230,7 @@ final class FixServerTest {
   @Test
   void connection_DuplicateCompIdOverTcp_SecondRefused() throws IOException {
     connect().logOn("CLIENT1");
-    TestClient second = connect();
+    FixTestClient second = connect();
     second.send(logon("CLIENT1"));
     assertEquals("5", field(second.read(), 35));
     second.assertClosedByServer();
@@ -299,7 +240,7 @@ final class FixServerTest {
 
   @Test
   void stop_LoggedOnClientReplies_ClosedAndThreadsStopped() throws Exception {
-    TestClient client = connect();
+    FixTestClient client = connect();
     client.logOn("CLIENT1");
 
     ExecutorService stopper = Executors.newSingleThreadExecutor();
@@ -321,7 +262,7 @@ final class FixServerTest {
 
   @Test
   void stop_ClientNeverReplies_ClosedAfterWait() throws IOException {
-    TestClient client = connect();
+    FixTestClient client = connect();
     client.logOn("CLIENT1");
     long start = System.nanoTime();
     server.stop(Duration.ofMillis(300));
@@ -333,7 +274,7 @@ final class FixServerTest {
 
   @Test
   void stop_ClientNotLoggedOn_ClosedSilently() throws IOException, InterruptedException {
-    TestClient client = connect();
+    FixTestClient client = connect();
     awaitTrue("connection accepted", () -> server.connections().size() == 1);
     server.stop(Duration.ofSeconds(1));
     client.assertClosedByServer();

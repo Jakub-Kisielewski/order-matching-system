@@ -121,4 +121,84 @@ class PriceLevelTest {
     assertEquals(0, priceLevel.size);
     assertEquals(0, orderToFill.shares);
   }
+
+  // with one order, head and tail are both that order
+  @Test
+  void addOrder_SingleOrder_HeadAndTailSame() {
+    PriceLevel priceLevel = new PriceLevel();
+    Order order = new Order();
+    priceLevel.addOrder(order);
+    assertEquals(order, priceLevel.headOrder);
+    assertEquals(order, priceLevel.tailOrder);
+  }
+
+  @Test
+  void removeOrder_LastOrder_HeadAndTailNull() {
+    PriceLevel priceLevel = new PriceLevel();
+    Order order1 = new Order();
+    Order order2 = new Order();
+    priceLevel.addOrder(order1);
+    priceLevel.addOrder(order2);
+    priceLevel.removeOrder(order2);
+    priceLevel.removeOrder(order1);
+    assertEquals(null, priceLevel.headOrder);
+    assertEquals(null, priceLevel.tailOrder);
+    assertEquals(0, priceLevel.size);
+  }
+
+  // a removed order is reused from the pool, so it must not keep pointing into the level
+  @Test
+  void removeOrder_ClearsRemovedOrdersLinks() {
+    PriceLevel priceLevel = new PriceLevel();
+    Order order1 = new Order();
+    Order order2 = new Order();
+    Order order3 = new Order();
+    priceLevel.addOrder(order1);
+    priceLevel.addOrder(order2);
+    priceLevel.addOrder(order3);
+    priceLevel.removeOrder(order2);
+    assertEquals(null, order2.prevOrder);
+    assertEquals(null, order2.nextOrder);
+    assertEquals(null, order2.parentPriceLevel);
+    assertEquals(order3, order1.nextOrder);
+    assertEquals(order1, order3.prevOrder);
+  }
+
+  // the old code left tailOrder pointing at a removed order once a level was emptied
+  @Test
+  void addOrder_AfterLevelEmptied_TailIsNewOrder() {
+    PriceLevel priceLevel = new PriceLevel();
+    Order old = new Order();
+    priceLevel.addOrder(old);
+    priceLevel.removeOrder(old);
+    Order first = new Order();
+    Order second = new Order();
+    priceLevel.addOrder(first);
+    assertEquals(first, priceLevel.tailOrder);
+    priceLevel.addOrder(second);
+    assertEquals(first, priceLevel.headOrder);
+    assertEquals(second, priceLevel.tailOrder);
+    assertEquals(second, first.nextOrder);
+    assertEquals(null, old.nextOrder);
+  }
+
+  // removing the order at the head when it is also the tail, after a tail removal
+  @Test
+  void removeOrder_HeadAfterTailRemoved_Empty() {
+    PriceLevel priceLevel = new PriceLevel();
+    Order order1 = new Order();
+    Order order2 = new Order();
+    priceLevel.addOrder(order1);
+    priceLevel.addOrder(order2);
+    priceLevel.removeOrder(order2);
+    assertEquals(order1, priceLevel.tailOrder);
+    priceLevel.removeOrder(order1);
+    assertEquals(null, priceLevel.headOrder);
+    assertEquals(null, priceLevel.tailOrder);
+  }
+
+  @Test
+  void toString_EmptyLevel_DoesNotThrow() {
+    assertEquals("", new PriceLevel().toString());
+  }
 }

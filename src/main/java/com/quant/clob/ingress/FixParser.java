@@ -83,6 +83,7 @@ final class FixParser {
   static final byte[] TEXT_VALUE_OUT_OF_RANGE = ascii("Value is out of range");
   static final byte[] TEXT_INVALID_TIMESTAMP = ascii("Invalid UTCTimestamp");
   static final byte[] TEXT_INVALID_IDENTIFIER = ascii("Identifier must be 1 to 20 printable ASCII characters");
+  static final byte[] TEXT_INVALID_CL_ORD_ID = ascii("ClOrdID must be a positive number of 1 to 18 digits");
   static final byte[] TEXT_UNSUPPORTED_SYMBOL = ascii("Unsupported symbol");
   static final byte[] TEXT_UNSUPPORTED_SIDE = ascii("Side must be 1 or 2");
   static final byte[] TEXT_UNSUPPORTED_ORD_TYPE = ascii("OrdType must be 1 or 2");
@@ -201,8 +202,8 @@ final class FixParser {
         frame.getBytes(valueStart, message.text, 0, length);
         message.textLength = length;
       }
-      case 11 -> message.clOrdIdLength = parseIdentifier(frame, valueStart, valueLength, message.clOrdId, tag, message);
-      case 41 -> message.origClOrdIdLength = parseIdentifier(frame, valueStart, valueLength, message.origClOrdId, tag, message);
+      case 11 -> message.clOrdId = parseClOrdIdField(frame, valueStart, valueLength, tag, message);
+      case 41 -> message.origClOrdId = parseClOrdIdField(frame, valueStart, valueLength, tag, message);
       case 55 -> {
         if (bytesEqual(frame, valueStart, valueLength, SYMBOL_AAPL)) {
           message.symbolId = FixMessage.SYMBOL_AAPL;
@@ -346,6 +347,25 @@ final class FixParser {
       return FixMessage.NOT_SET;
     }
     return timestamp;
+  }
+
+  // RoE ClOrdID format: digits only (else 373=6), 1 to 18 of them and not 0 (else 373=5). compared as a number,
+  // so leading zeros are allowed but count towards the 18. returns the ClOrdID, or NOT_SET (reject recorded)
+  private static long parseClOrdIdField(ByteBuf frame, int start, int length, int tag, FixMessage message) {
+    long value = 0;
+    for (int i = start; i < start + length; i++) {
+      byte b = frame.getByte(i);
+      if (b < '0' || b > '9') {
+        message.reject(FixMessage.REJECT_INCORRECT_DATA_FORMAT, tag, TEXT_INVALID_CL_ORD_ID);
+        return FixMessage.NOT_SET;
+      }
+      if (length <= FixMessage.MAX_CL_ORD_ID_DIGITS) value = value * 10 + (b - '0'); // can't overflow: 18 digits fit
+    }
+    if (length > FixMessage.MAX_CL_ORD_ID_DIGITS || value == 0) {
+      message.reject(FixMessage.REJECT_VALUE_INCORRECT, tag, TEXT_INVALID_CL_ORD_ID);
+      return FixMessage.NOT_SET;
+    }
+    return value;
   }
 
   // copies the value into destination and returns its length, or 0 if invalid (reject recorded)

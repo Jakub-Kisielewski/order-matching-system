@@ -23,7 +23,8 @@ final class FixMessage {
     static final int NOT_SET = -1;
     static final int NONE = -1;
 
-    static final int MAX_ID_LENGTH = 20; // tags 11, 41, 112
+    static final int MAX_ID_LENGTH = 20; // tag 112
+    static final int MAX_CL_ORD_ID_DIGITS = 18; // tags 11 and 41: 18 digits always fit in a long
     static final int MAX_TEXT_LENGTH = 128; // tag 58, longer inbound text is truncated
 
     // msgType values. 35 values that are unsupported (including ones longer than one character) become MSG_TYPE_UNSUPPORTED
@@ -83,8 +84,7 @@ final class FixMessage {
     int textLength;
 
     // D - NewOrderSingle and F - Order Cancel Request
-    final byte[] clOrdId = new byte[MAX_ID_LENGTH]; // 11
-    int clOrdIdLength;
+    long clOrdId; // 11, a positive number (RoE: ClOrdID format)
     int symbolId; // 55
     boolean isBuy; // 54
     long transactTime; // 60, UTC milliseconds since the epoch
@@ -96,8 +96,7 @@ final class FixMessage {
     byte timeInForce; // 59, TIME_IN_FORCE_DAY when absent
 
     // F - Order Cancel Request only
-    final byte[] origClOrdId = new byte[MAX_ID_LENGTH]; // 41
-    int origClOrdIdLength;
+    long origClOrdId; // 41, same format as 11
 
     // validation result
     int rejectReason; // 373 value to send, NONE if the message is valid
@@ -129,7 +128,7 @@ final class FixMessage {
 
         textLength = 0;
 
-        clOrdIdLength = 0;
+        clOrdId = NOT_SET;
         symbolId = NOT_SET;
         isBuy = false;
         transactTime = NOT_SET;
@@ -139,7 +138,7 @@ final class FixMessage {
         priceTicks = NOT_SET;
         timeInForce = TIME_IN_FORCE_DAY;
 
-        origClOrdIdLength = 0;
+        origClOrdId = NOT_SET;
 
         rejectReason = NONE;
         rejectTag = NOT_SET;
@@ -177,7 +176,7 @@ final class FixMessage {
                 .append(", sessionRejectReason=").append(sessionRejectReason)
                 .append(", text=").append(ascii(text, textLength));
             case MSG_TYPE_LOGOUT -> output.append(", text=").append(ascii(text, textLength));
-            case MSG_TYPE_NEW_ORDER_SINGLE -> output.append(", clOrdId=").append(ascii(clOrdId, clOrdIdLength))
+            case MSG_TYPE_NEW_ORDER_SINGLE -> output.append(", clOrdId=").append(clOrdId)
                 .append(", symbolId=").append(symbolId)
                 .append(", isBuy=").append(isBuy)
                 .append(", transactTime=").append(transactTime)
@@ -185,8 +184,8 @@ final class FixMessage {
                 .append(", isMarketOrder=").append(isMarketOrder)
                 .append(", priceTicks=").append(priceTicks)
                 .append(", timeInForce=").append((char) timeInForce);
-            case MSG_TYPE_ORDER_CANCEL_REQUEST -> output.append(", origClOrdId=").append(ascii(origClOrdId, origClOrdIdLength))
-                .append(", clOrdId=").append(ascii(clOrdId, clOrdIdLength))
+            case MSG_TYPE_ORDER_CANCEL_REQUEST -> output.append(", origClOrdId=").append(origClOrdId)
+                .append(", clOrdId=").append(clOrdId)
                 .append(", symbolId=").append(symbolId)
                 .append(", isBuy=").append(isBuy)
                 .append(", transactTime=").append(transactTime)

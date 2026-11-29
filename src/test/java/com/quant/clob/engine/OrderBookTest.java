@@ -1,6 +1,7 @@
 package com.quant.clob.engine;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -14,12 +15,14 @@ import org.junit.jupiter.api.Test;
 final class OrderBookTest {
 
   private OrderBook orderBook;
-  private Map<Integer, Order> orders;
+  private PriceLevelPool priceLevelPool;
+  private List<Order> filledOrders; // resting orders the book reported as fully filled
 
   @BeforeEach
   void setup() {
-    orders = new HashMap<>();
-    orderBook = new OrderBook(new HashMap<>(), new HashMap<>(), orders, new PriceLevelPool(50));
+    filledOrders = new ArrayList<>();
+    priceLevelPool = new PriceLevelPool(50);
+    orderBook = new OrderBook(new HashMap<>(), new HashMap<>(), priceLevelPool, filledOrders::add);
   }
 
   @Test
@@ -159,11 +162,12 @@ final class OrderBookTest {
     assertEquals(orderToFill, orderBook.buyTree.get(11).headOrder);
     assertEquals(5, orderToFill.shares);
     assertEquals(5, orderBook.buyTree.get(11).totalVolume);
-    assertEquals(2, orders.size());
-    assertEquals(order3, orders.get(3));
-    assertEquals(orderToFill, orders.get(4));
-    assertEquals(0, order1.price);
-    assertEquals(0, order2.price);
+    assertEquals(2, orderBook.restingOrderCount());
+    assertEquals(true, order3.parentPriceLevel != null);
+    assertEquals(true, orderToFill.parentPriceLevel != null);
+    assertEquals(List.of(order1, order2), filledOrders);
+    assertEquals(null, order1.parentPriceLevel);
+    assertEquals(null, order2.parentPriceLevel);
   }
 
   @Test
@@ -176,8 +180,9 @@ final class OrderBookTest {
     orderBook.executeOrder(order);
     orderBook.cancelOrder(order);
     assertEquals(0, orderBook.buyTree.size());
-    assertEquals(0, orders.size());
-    assertEquals(0, order.price);
+    assertEquals(0, orderBook.restingOrderCount());
+    assertEquals(null, order.parentPriceLevel);
+    assertEquals(0, filledOrders.size()); // a cancel is not a fill
   }
 
   @Test
@@ -206,8 +211,10 @@ final class OrderBookTest {
     assertEquals(order2, priceLevel.headOrder);
     assertEquals(order3, priceLevel.tailOrder);
     assertEquals(10, priceLevel.totalVolume);
-    assertEquals(2, orders.size());
-    assertEquals(null, orders.get(1));
+    assertEquals(2, orderBook.restingOrderCount());
+    assertEquals(null, order1.parentPriceLevel);
+    assertEquals(null, order1.nextOrder);
+    assertEquals(null, order2.prevOrder);
   }
 
   @Test
@@ -238,8 +245,10 @@ final class OrderBookTest {
     assertEquals(order3, order1.nextOrder);
     assertEquals(order1, order3.prevOrder);
     assertEquals(10, priceLevel.totalVolume);
-    assertEquals(2, orders.size());
-    assertEquals(null, orders.get(2));
+    assertEquals(2, orderBook.restingOrderCount());
+    assertEquals(null, order2.parentPriceLevel);
+    assertEquals(null, order2.nextOrder);
+    assertEquals(null, order2.prevOrder);
   }
 
   @Test
@@ -269,34 +278,106 @@ final class OrderBookTest {
     assertEquals(order2, priceLevel.tailOrder);
     assertEquals(null, order2.nextOrder);
     assertEquals(10, priceLevel.totalVolume);
-    assertEquals(2, orders.size());
-    assertEquals(null, orders.get(3));
+    assertEquals(2, orderBook.restingOrderCount());
+    assertEquals(null, order3.parentPriceLevel);
+    assertEquals(null, order3.prevOrder);
   }
 
+  // the book reports every resting order it fills and returns every emptied level to the pool
   @Test
-  void executeOrder_FilledOrdersReturnedToPool_Success() {
-    OrderPool orderPool = new OrderPool(50);
+  void executeOrder_FilledOrdersReportedAndLevelsRecycled_Success() {
     int idNumber = 1;
     for (int i = 0; i < 5000; i++) {
+      List<Order> resting = new ArrayList<>();
       for (int j = 0; j < 3; j++) {
-        Order restingOrder = orderPool.getNewOrder();
+        Order restingOrder = new Order();
         restingOrder.idNumber = idNumber++;
-        restingOrder.price = 10;
+        restingOrder.price = 10 + (i % 7);
         restingOrder.isBuy = false;
         restingOrder.shares = 5;
-        orderBook.executeOrder(restingOrder);
+        assertEquals(true, orderBook.executeOrder(restingOrder));
+        resting.add(restingOrder);
       }
-      Order orderToFill = orderPool.getNewOrder();
+      Order orderToFill = new Order();
       orderToFill.idNumber = idNumber++;
-      orderToFill.price = 10;
+      orderToFill.price = 10 + (i % 7);
       orderToFill.isBuy = true;
       orderToFill.shares = 15;
-      orderToFill.isMarketOrder = false;
-      orderBook.executeOrder(orderToFill);
+      assertEquals(false, orderBook.executeOrder(orderToFill));
+      assertEquals(resting, filledOrders);
+      filledOrders.clear();
     }
     assertEquals(0, orderBook.sellTree.size());
     assertEquals(0, orderBook.buyTree.size());
-    assertEquals(0, orders.size());
+    assertEquals(0, orderBook.restingOrderCount());
+    assertEquals(priceLevelPool.capacity(), priceLevelPool.freeCount());
+  }
+
+  @Test
+  void executeOrder_ReturnsWhetherOrderRested() {
+    Order sell = new Order();
+    sell.price = 10;
+    sell.shares = 10;
+    assertEquals(true, orderBook.executeOrder(sell));
+
+    Order partialBuy = new Order();
+    partialBuy.price = 10;
+    partialBuy.isBuy = true;
+    partialBuy.shares = 4;
+    assertEquals(false, orderBook.executeOrder(partialBuy)); // filled in full against the resting sell
+
+    Order marketBuy = new Order();
+    marketBuy.isBuy = true;
+    marketBuy.isMarketOrder = true;
+    marketBuy.shares = 100; // more than the book holds: the remainder is discarded, never rested
+    assertEquals(false, orderBook.executeOrder(marketBuy));
+    assertEquals(94, marketBuy.shares);
+    assertEquals(0, orderBook.restingOrderCount());
+
+    Order limitBuy = new Order();
+    limitBuy.price = 9;
+    limitBuy.isBuy = true;
+    limitBuy.shares = 1;
+    assertEquals(true, orderBook.executeOrder(limitBuy));
+    assertEquals(1, orderBook.restingOrderCount());
+  }
+
+  @Test
+  void hasRoomToRest_PriceLevelPoolEmpty_OnlyExistingLevelsHaveRoom() {
+    OrderBook smallBook = new OrderBook(new HashMap<>(), new HashMap<>(), new PriceLevelPool(2), filledOrders::add);
+    Order buy = new Order();
+    buy.isBuy = true;
+    buy.price = 10;
+    buy.shares = 1;
+    smallBook.executeOrder(buy);
+    Order sell = new Order();
+    sell.price = 20;
+    sell.shares = 1;
+    smallBook.executeOrder(sell);
+
+    assertEquals(true, smallBook.hasRoomToRest(true, 10)); // existing buy level
+    assertEquals(true, smallBook.hasRoomToRest(false, 20)); // existing sell level
+    assertEquals(false, smallBook.hasRoomToRest(true, 11)); // would need a new level
+    assertEquals(false, smallBook.hasRoomToRest(false, 10)); // 10 exists, but only on the buy side
+  }
+
+  @Test
+  void cancelOrder_NotResting_Throws() {
+    Order order = new Order();
+    order.price = 10;
+    order.shares = 10;
+    assertThrows(IllegalStateException.class, () -> orderBook.cancelOrder(order));
+  }
+
+  @Test
+  void cancelOrder_LastOrderAtLevel_LevelReturnedToPool() {
+    Order order = new Order();
+    order.price = 10;
+    order.shares = 10;
+    orderBook.executeOrder(order);
+    assertEquals(priceLevelPool.capacity() - 1, priceLevelPool.freeCount());
+    orderBook.cancelOrder(order);
+    assertEquals(priceLevelPool.capacity(), priceLevelPool.freeCount());
   }
 
   @Test
@@ -518,11 +599,12 @@ final class OrderBookTest {
   void bestPointers_RandomOperations_Success() {
     Random random = new Random(42);
     int idNumber = 1;
+    List<Order> maybeResting = new ArrayList<>(); // orders that rested; some have since been filled
     for (int i = 0; i < 20000; i++) {
       int action = random.nextInt(10);
-      if (action < 2 && !orders.isEmpty()) {
-        List<Order> restingOrders = new ArrayList<>(orders.values());
-        orderBook.cancelOrder(restingOrders.get(random.nextInt(restingOrders.size())));
+      Order toCancel = action < 2 ? pickRestingOrder(maybeResting, random) : null;
+      if (toCancel != null) {
+        orderBook.cancelOrder(toCancel);
       } else {
         Order order = new Order();
         order.idNumber = idNumber++;
@@ -530,10 +612,36 @@ final class OrderBookTest {
         order.shares = 1 + random.nextInt(10);
         order.isMarketOrder = action == 2;
         order.price = order.isMarketOrder ? 0 : 1 + random.nextInt(20);
-        orderBook.executeOrder(order);
+        if (orderBook.executeOrder(order)) {
+          maybeResting.add(order);
+        }
       }
       assertBestPointersMatchTrees();
+      assertEquals(countRestingOrders(), orderBook.restingOrderCount());
     }
+  }
+
+  // a random order still in the book, dropping ones that have filled. null if none are left
+  private static Order pickRestingOrder(List<Order> maybeResting, Random random) {
+    while (!maybeResting.isEmpty()) {
+      int index = random.nextInt(maybeResting.size());
+      Order candidate = maybeResting.get(index);
+      if (candidate.parentPriceLevel != null) {
+        maybeResting.set(index, maybeResting.get(maybeResting.size() - 1));
+        maybeResting.remove(maybeResting.size() - 1);
+        return candidate;
+      }
+      maybeResting.set(index, maybeResting.get(maybeResting.size() - 1));
+      maybeResting.remove(maybeResting.size() - 1);
+    }
+    return null;
+  }
+
+  private int countRestingOrders() {
+    int count = 0;
+    for (PriceLevel level : orderBook.buyTree.values()) count += level.size;
+    for (PriceLevel level : orderBook.sellTree.values()) count += level.size;
+    return count;
   }
 
   private void assertBestPointersMatchTrees() {

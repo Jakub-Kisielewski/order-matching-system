@@ -4,41 +4,58 @@ import java.util.Collections;
 import java.util.Map;
 import java.util.TreeMap;
 
+/**
+ * Matching only: price levels, time priority and the best bid/ask pointers.
+ *
+ * The book owns its price levels (taken from and returned to the PriceLevelPool) but not the
+ * orders. It never resets or frees an order: it reports a resting order that has fully filled to
+ * its OrderBookListener, and executeOrder says whether the incoming order rested, so the owner
+ * decides what happens to each order.
+ */
 final class OrderBook implements MatchListener {
     final TreeMap<Integer, PriceLevel> buyTree; // descending for highest bid
     final TreeMap<Integer, PriceLevel> sellTree; // ascending for lowest ask 
     private final Map<Integer, PriceLevel> buyPriceLevels;
     private final Map<Integer, PriceLevel> sellPriceLevels;
-    private final Map<Integer, Order> orders;
 
     private final PriceLevelPool priceLevelPool;
+    private final OrderBookListener listener;
 
     private PriceLevel bestBid; // highest buy price level, null when no bids
     private PriceLevel bestAsk; // lowest sell price level, null when no asks
+    private int restingOrderCount;
 
-    public OrderBook(Map<Integer, PriceLevel> buyPriceLevels, Map<Integer, PriceLevel> sellPriceLevels, Map<Integer, Order> orders, PriceLevelPool priceLevelPool) {
+    OrderBook(Map<Integer, PriceLevel> buyPriceLevels, Map<Integer, PriceLevel> sellPriceLevels, PriceLevelPool priceLevelPool, OrderBookListener listener) {
         buyTree = new TreeMap<>(Collections.reverseOrder());
         sellTree = new TreeMap<>();
         this.buyPriceLevels = buyPriceLevels;
         this.sellPriceLevels = sellPriceLevels;
-        this.orders = orders;
         this.priceLevelPool = priceLevelPool;
+        this.listener = listener;
     } 
     
-    void executeOrder(Order order) {
+    // matches the order, then rests whatever a limit order has left. true if the order is now resting.
+    // false means it filled completely, or it was a market order whose remainder is discarded:
+    // either way the book holds no reference to it
+    boolean executeOrder(Order order) {
         PriceLevel priceLevelOrderAddedTo;
         if (order.isMarketOrder) {
             priceLevelOrderAddedTo = executeMarketOrder(order);
         } else {
             priceLevelOrderAddedTo = executeLimitOrder(order);
         }
+        return priceLevelOrderAddedTo != null;
+    }
 
-        if (priceLevelOrderAddedTo == null) {
-            freeOrderObject(order);
-            return;
-        }
+    // capacity check before matching (RoE: Capacity limits). a limit order may only be accepted if it
+    // could rest: its price already has a level on its own side, or a free level is left
+    boolean hasRoomToRest(boolean isBuy, int price) {
+        Map<Integer, PriceLevel> priceLevels = isBuy ? buyPriceLevels : sellPriceLevels;
+        return priceLevels.containsKey(price) || priceLevelPool.freeCount() > 0;
+    }
 
-        orders.put(order.idNumber, order);
+    int restingOrderCount() {
+        return restingOrderCount;
     }
 
     // returns price level order added to
@@ -104,27 +121,23 @@ final class OrderBook implements MatchListener {
         }
     }
 
+    // removes a resting order from the book. the caller has already checked the order is live, so
+    // cancelling one that isn't resting is a bug and throws. the order itself is left for the caller to free
     void cancelOrder(Order order) {
-        if (!orders.containsKey(order.idNumber)) {
-            throw new NullPointerException("Cancel attempt failed with order id " + order.idNumber);
+        PriceLevel priceLevel = order.parentPriceLevel;
+        if (priceLevel == null) {
+            throw new IllegalStateException("Cancelling an order that is not resting: " + order);
         }
 
-        PriceLevel priceLevel;
-        if (order.isBuy) {
-            priceLevel = buyPriceLevels.get(order.price);
-            priceLevel.removeOrder(order);
-            if (priceLevel.isEmpty()) {
+        priceLevel.removeOrder(order);
+        restingOrderCount--;
+        if (priceLevel.isEmpty()) {
+            if (order.isBuy) {
                 removeBuyPriceLevel(priceLevel);
-            }
-        } else {
-            priceLevel = sellPriceLevels.get(order.price);
-            priceLevel.removeOrder(order);
-            if (priceLevel.isEmpty()) {
+            } else {
                 removeSellPriceLevel(priceLevel);
             }
         }
-
-        freeOrderObject(order);
     }
 
     // helpers
@@ -138,6 +151,7 @@ final class OrderBook implements MatchListener {
         }
 
         priceLevel.addOrder(order);
+        restingOrderCount++;
         return priceLevel;
     }
 
@@ -151,11 +165,16 @@ final class OrderBook implements MatchListener {
         }
 
         priceLevel.addOrder(order);
+        restingOrderCount++;
         return priceLevel;
     }
 
     private PriceLevel createPriceLevel(TreeMap<Integer, PriceLevel> tree, Map<Integer, PriceLevel> priceLevels, int price) {
-        PriceLevel newPriceLevel = priceLevelPool.getNewPriceLevel();
+        PriceLevel newPriceLevel = priceLevelPool.acquire();
+        if (newPriceLevel == null) {
+            // hasRoomToRest is checked before matching, so running out here is a bug
+            throw new IllegalStateException("No free price level for price " + price);
+        }
         newPriceLevel.priceLevel = price;
         tree.put(price, newPriceLevel);
         priceLevels.put(price, newPriceLevel);
@@ -184,7 +203,7 @@ final class OrderBook implements MatchListener {
         unlinkPriceLevel(priceLevel);
         buyTree.remove(priceLevel.priceLevel);
         buyPriceLevels.remove(priceLevel.priceLevel);
-        PriceLevel.freePriceLevelObject(priceLevel);
+        priceLevelPool.release(priceLevel);
     }
 
     private void removeSellPriceLevel(PriceLevel priceLevel) {
@@ -194,7 +213,7 @@ final class OrderBook implements MatchListener {
         unlinkPriceLevel(priceLevel);
         sellTree.remove(priceLevel.priceLevel);
         sellPriceLevels.remove(priceLevel.priceLevel);
-        PriceLevel.freePriceLevelObject(priceLevel);
+        priceLevelPool.release(priceLevel);
     }
 
     private static void unlinkPriceLevel(PriceLevel priceLevel) {
@@ -206,21 +225,6 @@ final class OrderBook implements MatchListener {
         }
     }
 
-    static void freeOrderBookObject(OrderBook orderBook) {
-        orderBook.buyTree.clear();
-        orderBook.sellTree.clear();
-        orderBook.buyPriceLevels.clear();
-        orderBook.sellPriceLevels.clear();
-        orderBook.orders.clear();
-        orderBook.bestBid = null;
-        orderBook.bestAsk = null;
-    }
-
-    private final void freeOrderObject(Order order) {
-        orders.remove(order.idNumber);
-        Order.freeOrderObject(order);
-    }
-    
     PriceLevel getBestBid() {
         return bestBid;
     }
@@ -241,9 +245,11 @@ final class OrderBook implements MatchListener {
     public void onTrade(Order resting, Order order, int quantity) {//  reporting eventually
         }
 
+    // called by PriceLevel.fillOrder once the resting order has been unlinked
     @Override
     public void onOrderFilled(Order resting) {
-        freeOrderObject(resting);
+        restingOrderCount--;
+        listener.onRestingOrderFilled(resting);
     }
 
 }

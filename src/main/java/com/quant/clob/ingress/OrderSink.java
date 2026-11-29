@@ -6,10 +6,13 @@ package com.quant.clob.ingress;
  * Called on the connection's Netty thread. The FixMessage is reused for the next frame, so an
  * implementation must copy what it needs before returning (e.g. into a Disruptor event) and must
  * not block.
+ *
+ * Each method returns true if the message was accepted, or false if it couldn't be queued because
+ * the exchange is busy. The session then sends the RoE's "Exchange busy" Reject.
  */
 interface OrderSink {
 
-  void onNewOrderSingle(int clientIndex, FixMessage message);
+  boolean onNewOrderSingle(int clientIndex, FixMessage message);
 
-  void onOrderCancelRequest(int clientIndex, FixMessage message);
+  boolean onOrderCancelRequest(int clientIndex, FixMessage message);
 }
