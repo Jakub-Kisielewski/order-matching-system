@@ -152,4 +152,119 @@ final class ExchangeTest {
     assertEquals(Exchange.HALT_THREAD_NAME, haltThread.get());
     assertEquals(true, exchange.isHalted());
   }
+
+  // engine replies over TCP (step 9)
+
+  private static String field(String message, int tag) {
+    for (String field : message.split("\\|")) {
+      if (field.startsWith(tag + "=")) return field.substring(field.indexOf('=') + 1);
+    }
+    return null;
+  }
+
+  private static String header(int seq) {
+    return "49=CLIENT1|56=EXCH|34=" + seq + "|52=20261128-09:30:00.000|";
+  }
+
+  private static String limitOrder(int seq, long clOrdId, int quantity) {
+    return "35=D|" + header(seq) + "11=" + clOrdId + "|55=AAPL|54=1|60=20261128-09:30:00.000|38=" + quantity + "|40=2|44=10.50|";
+  }
+
+  private static String cancel(int seq, long clOrdId, long origClOrdId, int quantity) {
+    return "35=F|" + header(seq) + "41=" + origClOrdId + "|11=" + clOrdId + "|55=AAPL|54=1|60=20261128-09:30:00.000|38=" + quantity + "|";
+  }
+
+  private void startExchange(int maxOrders) throws Exception {
+    exchange = new Exchange("127.0.0.1", 0, () -> { }, maxOrders, 100);
+    exchange.start();
+    connectAndLogOn();
+  }
+
+  @Test
+  void engineReply_ClOrdIdNotIncreasing_SessionRejectReachesClient() throws Exception {
+    startExchange(100);
+    send(limitOrder(2, 5, 100));
+    send(limitOrder(3, 5, 100));
+    String reject = readMessage();
+    assertEquals("3", field(reject, 35));
+    assertEquals("2", field(reject, 34));
+    assertEquals("3", field(reject, 45));
+    assertEquals("99", field(reject, 373));
+    assertEquals(null, field(reject, 371));
+    assertEquals("ClOrdID must be greater than the previous one", field(reject, 58));
+  }
+
+  @Test
+  void engineReply_OrderBookFull_SessionRejectReachesClient() throws Exception {
+    startExchange(1);
+    send(limitOrder(2, 1, 100));
+    send(limitOrder(3, 2, 100));
+    String reject = readMessage();
+    assertEquals("3", field(reject, 35));
+    assertEquals("3", field(reject, 45));
+    assertEquals("Order book full", field(reject, 58));
+  }
+
+  @Test
+  void engineReply_UnknownOrder_OrderCancelRejectReachesClient() throws Exception {
+    startExchange(100);
+    send(cancel(2, 11, 10, 100));
+    String reject = readMessage();
+    assertEquals("9", field(reject, 35));
+    assertEquals("NONE", field(reject, 37));
+    assertEquals("11", field(reject, 11));
+    assertEquals("10", field(reject, 41));
+    assertEquals("8", field(reject, 39));
+    assertEquals("1", field(reject, 434));
+    assertEquals("1", field(reject, 102));
+    assertEquals("Unknown order", field(reject, 58));
+  }
+
+  @Test
+  void engineReply_CancelDoesNotMatch_OrderCancelRejectWithOrderId() throws Exception {
+    startExchange(100);
+    send(limitOrder(2, 10, 100));
+    send(cancel(3, 11, 10, 50)); // wrong quantity
+    String reject = readMessage();
+    assertEquals("9", field(reject, 35));
+    assertEquals("1", field(reject, 37)); // the engine's first order ID
+    assertEquals("0", field(reject, 39)); // nothing has filled
+    assertEquals("99", field(reject, 102));
+    assertEquals("Side, symbol or quantity does not match the order", field(reject, 58));
+    assertEquals(1, exchange.engine().liveOrderCount()); // the order is still there
+  }
+
+  // replies arrive in the order the engine made them, numbered consecutively
+  @Test
+  void engineReplies_ManyInOrder() throws Exception {
+    startExchange(100);
+    send(limitOrder(2, 1_000_000, 1));
+    int count = 3_000;
+    StringBuilder burst = new StringBuilder();
+    for (int i = 0; i < count; i++) {
+      burst.append(build(limitOrder(3 + i, 1, 1))); // every one a duplicate ClOrdID
+    }
+    socket.getOutputStream().write(burst.toString().replace('|', '\u0001').getBytes(StandardCharsets.US_ASCII));
+    socket.getOutputStream().flush();
+    for (int i = 0; i < count; i++) {
+      String reject = readMessage();
+      assertEquals(String.valueOf(2 + i), field(reject, 34));
+      assertEquals(String.valueOf(3 + i), field(reject, 45));
+    }
+  }
+
+  // engine replies and the session's own replies share one sequence of outbound numbers
+  @Test
+  void engineAndSessionReplies_ShareSequenceNumbers() throws Exception {
+    startExchange(100);
+    send(limitOrder(2, 5, 100));
+    send(limitOrder(3, 5, 100)); // engine reply
+    send(limitOrder(4, 6, 0)); // invalid quantity: the session rejects it itself
+    String first = readMessage();
+    String second = readMessage();
+    java.util.Set<String> seqNums = java.util.Set.of(field(first, 34), field(second, 34));
+    assertEquals(java.util.Set.of("2", "3"), seqNums);
+    java.util.Set<String> refSeqNums = java.util.Set.of(field(first, 45), field(second, 45));
+    assertEquals(java.util.Set.of("3", "4"), refSeqNums);
+  }
 }

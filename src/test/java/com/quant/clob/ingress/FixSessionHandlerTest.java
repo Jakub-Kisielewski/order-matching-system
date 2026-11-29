@@ -17,18 +17,22 @@ import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.embedded.EmbeddedChannel;
 
+import com.quant.clob.disruptor.OutboundEvent;
+
 final class FixSessionHandlerTest {
 
   private static final long WALL_TIME = Instant.parse("2026-11-28T09:30:00.123Z").toEpochMilli();
   private static final String WALL_TIME_TEXT = "20261128-09:30:00.123";
 
   private SessionRegistry registry;
+  private SessionDirectory directory;
   private RecordingOrderSink orderSink;
   private EmbeddedChannel channel;
 
   @BeforeEach
   void setup() {
     registry = new SessionRegistry();
+    directory = new SessionDirectory();
     orderSink = new RecordingOrderSink();
     channel = newChannel();
   }
@@ -39,7 +43,7 @@ final class FixSessionHandlerTest {
   private EmbeddedChannel newChannel() {
     EmbeddedChannel newChannel = new EmbeddedChannel();
     newChannel.freezeTime();
-    FixSessionHandler.configurePipeline(newChannel.pipeline(), registry, orderSink, () -> WALL_TIME);
+    FixSessionHandler.configurePipeline(newChannel.pipeline(), registry, directory, orderSink, () -> WALL_TIME);
     return newChannel;
   }
 
@@ -156,19 +160,22 @@ final class FixSessionHandlerTest {
   // records accepted messages. set busy to make it refuse them, as a full ring buffer would
   private static final class RecordingOrderSink implements OrderSink {
     final List<String> received = new ArrayList<>();
+    final List<Long> sessionIds = new ArrayList<>();
     boolean busy;
 
     @Override
-    public boolean onNewOrderSingle(int clientIndex, FixMessage message) {
+    public boolean onNewOrderSingle(int clientIndex, long sessionId, FixMessage message) {
       if (busy) return false;
+      sessionIds.add(sessionId);
       received.add("D client=" + clientIndex + " clOrdId=" + message.clOrdId
           + " buy=" + message.isBuy + " qty=" + message.quantity + " priceTicks=" + message.priceTicks);
       return true;
     }
 
     @Override
-    public boolean onOrderCancelRequest(int clientIndex, FixMessage message) {
+    public boolean onOrderCancelRequest(int clientIndex, long sessionId, FixMessage message) {
       if (busy) return false;
+      sessionIds.add(sessionId);
       received.add("F client=" + clientIndex + " clOrdId=" + message.clOrdId
           + " origClOrdId=" + message.origClOrdId + " qty=" + message.quantity);
       return true;
@@ -809,5 +816,170 @@ final class FixSessionHandlerTest {
     while ((fields = nextOutbound()) != null) {
       // drain and release outbound buffers
     }
+  }
+
+  // engine replies (step 9)
+
+  @Test
+  void sessionId_RegisteredInDirectoryAtLogon() {
+    logOn();
+    assertEquals(1, handler().sessionId());
+    assertEquals(handler(), directory.find(1, handler().sessionId()));
+  }
+
+  @Test
+  void sessionId_PassedOnWithOrdersAndCancels() {
+    logOn();
+    send(limitOrder(2));
+    send("35=F|" + header(3) + "41=1001|11=1002|55=AAPL|54=1|60=20261128-09:30:00.000|38=100|");
+    assertEquals(List.of(handler().sessionId(), handler().sessionId()), orderSink.sessionIds);
+  }
+
+  @Test
+  void sessionId_DifferentForEachLogon() {
+    logOn();
+    long first = handler().sessionId();
+    channel.close();
+    assertEquals(null, directory.find(1, first)); // removed when the connection closed
+
+    channel = newChannel();
+    logOn();
+    assertEquals(true, handler().sessionId() > first);
+    assertEquals(handler(), directory.find(1, handler().sessionId()));
+  }
+
+  // a refused duplicate logon never becomes the client's session
+  @Test
+  void sessionId_RefusedDuplicateNotRegistered() {
+    logOn();
+    FixSessionHandler first = handler();
+    EmbeddedChannel second = newChannel();
+    send(second, logon("CLIENT1", 1));
+    assertEquals(first, directory.find(1, OutboundEvent.NO_SESSION));
+  }
+
+  // engine replies are written, then flushed together by the dispatcher
+  @Test
+  void engineReject_WrittenThenSentOnFlush() {
+    logOn();
+    assertEquals(true, handler().sendEngineReject(5, OutboundEvent.REJECT_CL_ORD_ID_NOT_INCREASING));
+    assertNothingSent(); // written, not yet flushed
+    handler().flushEngineReplies();
+    Map<Integer, String> fields = nextOutbound();
+    assertEquals("3", fields.get(35));
+    assertEquals("2", fields.get(34));
+    assertEquals("5", fields.get(45));
+    assertEquals("99", fields.get(373));
+    assertEquals(null, fields.get(371));
+    assertEquals("ClOrdID must be greater than the previous one", fields.get(58));
+    assertEquals("CLIENT1", fields.get(56));
+  }
+
+  @Test
+  void engineReject_OrderBookFullText() {
+    logOn();
+    handler().sendEngineReject(9, OutboundEvent.REJECT_ORDER_BOOK_FULL);
+    handler().flushEngineReplies();
+    Map<Integer, String> fields = nextOutbound();
+    assertEquals("9", fields.get(45));
+    assertEquals("Order book full", fields.get(58));
+  }
+
+  @Test
+  void orderCancelReject_AllFields() {
+    logOn();
+    assertEquals(true, handler().sendOrderCancelReject(17, 1002, 1001, (byte) '1', 99));
+    handler().flushEngineReplies();
+    Map<Integer, String> fields = nextOutbound();
+    assertEquals("9", fields.get(35));
+    assertEquals("2", fields.get(34));
+    assertEquals("17", fields.get(37));
+    assertEquals("1002", fields.get(11));
+    assertEquals("1001", fields.get(41));
+    assertEquals("1", fields.get(39));
+    assertEquals("1", fields.get(434));
+    assertEquals("99", fields.get(102));
+    assertEquals("Side, symbol or quantity does not match the order", fields.get(58));
+  }
+
+  // each CxlRejReason gets the RoE's text, and an unknown order is 37=NONE
+  @Test
+  void orderCancelReject_TextForEachReason() {
+    logOn();
+    Object[][] cases = {
+      {0, "Too late to cancel"}, {1, "Unknown order"}, {6, "Duplicate ClOrdID"},
+      {99, "Side, symbol or quantity does not match the order"}, {2, "Other"}
+    };
+    for (Object[] testCase : cases) {
+      handler().sendOrderCancelReject(FixMessage.NOT_SET, 1002, 1001, (byte) '8', (int) testCase[0]);
+      handler().flushEngineReplies();
+      Map<Integer, String> fields = nextOutbound();
+      assertEquals(String.valueOf(testCase[0]), fields.get(102));
+      assertEquals(testCase[1], fields.get(58));
+      assertEquals("NONE", fields.get(37));
+    }
+  }
+
+  // engine replies share the session's outbound sequence numbers with everything else it sends
+  @Test
+  void engineReplies_InterleaveWithSessionSequenceNumbers() {
+    logOn();
+    send("35=1|" + header(2) + "112=A|");
+    assertNextOutbound("0", 2);
+    handler().sendEngineReject(3, OutboundEvent.REJECT_CL_ORD_ID_NOT_INCREASING);
+    handler().sendOrderCancelReject(1, 5, 4, (byte) '0', 6);
+    handler().flushEngineReplies();
+    assertNextOutbound("3", 3);
+    assertNextOutbound("9", 4);
+    send("35=1|" + header(3) + "112=B|");
+    assertNextOutbound("0", 5);
+  }
+
+  // RoE: sent while the connection is open, including after a deliberate Logout
+  @Test
+  void engineReplies_SentDuringDeliberateLogout() {
+    logOn();
+    handler().logout("Exchange closing".getBytes(StandardCharsets.US_ASCII));
+    assertNextOutbound("5", 2);
+    assertEquals(true, handler().sendEngineReject(4, OutboundEvent.REJECT_ORDER_BOOK_FULL));
+    handler().flushEngineReplies();
+    assertNextOutbound("3", 3);
+  }
+
+  @Test
+  void engineReplies_DroppedOnceClosed() {
+    logOn();
+    FixSessionHandler session = handler(); // the pipeline drops its handlers once the channel closes
+    send("35=5|" + header(2));
+    nextOutbound(); // Logout acknowledged
+    assertClosed();
+    assertEquals(false, session.sendEngineReject(2, OutboundEvent.REJECT_ORDER_BOOK_FULL));
+    assertEquals(false, session.sendOrderCancelReject(1, 2, 1, (byte) '0', 1));
+    session.flushEngineReplies();
+    assertNothingSent();
+  }
+
+  // an engine reply counts as sending, so the heartbeat timer restarts after it
+  @Test
+  void engineReplies_RestartHeartbeatTimer() {
+    logOn();
+    send(heartbeat(2)); // keep the reader side busy so no Test Request is sent
+    advance(20_000);
+    handler().sendEngineReject(2, OutboundEvent.REJECT_ORDER_BOOK_FULL);
+    handler().flushEngineReplies();
+    assertNextOutbound("3", 2);
+    send(heartbeat(3));
+    advance(29_900);
+    assertNothingSent();
+    advance(100);
+    assertNextOutbound("0", 3);
+  }
+
+  @Test
+  void flushEngineReplies_NothingWritten_NothingSent() {
+    logOn();
+    handler().flushEngineReplies();
+    assertNothingSent();
+    assertOpen();
   }
 }

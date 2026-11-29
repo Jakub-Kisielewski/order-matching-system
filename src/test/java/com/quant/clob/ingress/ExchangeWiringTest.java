@@ -20,6 +20,7 @@ import org.junit.jupiter.api.Test;
 import com.lmax.disruptor.EventHandler;
 import com.quant.clob.disruptor.InboundEvent;
 import com.quant.clob.disruptor.InboundRing;
+import com.quant.clob.disruptor.OutboundRing;
 import com.quant.clob.engine.EngineEventHandler;
 import com.quant.clob.engine.EngineResponses;
 import com.quant.clob.engine.MatchingEngine;
@@ -38,7 +39,8 @@ final class ExchangeWiringTest {
   private void start(EventHandler<InboundEvent> handler) throws InterruptedException {
     ring = new InboundRing(handler, IngressGateway.PRODUCER_TYPE, halts::incrementAndGet);
     ring.start();
-    gateway = new IngressGateway("127.0.0.1", 0, ring.ringBuffer(), ring::isHalted);
+    // the engine here replies to RecordingResponses, so this outbound ring stays empty
+    gateway = new IngressGateway("127.0.0.1", 0, ring.ringBuffer(), ring::isHalted, new OutboundRing());
     gateway.start();
   }
 

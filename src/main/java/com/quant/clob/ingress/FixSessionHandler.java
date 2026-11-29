@@ -11,6 +11,8 @@ import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.ChannelPipeline;
 import io.netty.util.concurrent.ScheduledFuture;
 
+import com.quant.clob.disruptor.OutboundEvent;
+
 /**
  * One FIX session: a per-connection state machine that applies the session rules in
  * docs/RULES_OF_ENGAGEMENT.md and passes valid orders and cancels to an OrderSink.
@@ -18,6 +20,12 @@ import io.netty.util.concurrent.ScheduledFuture;
  * Pipeline: FixFrameDecoder → FixSessionHandler. The handler parses each frame itself (it owns
  * the FixParser, the reused FixMessage and the FixEncoder) and is the only thing that writes to
  * the channel, so it is also the only owner of the outbound sequence number.
+ *
+ * Engine replies (step 9): at Logon the session registers in the SessionDirectory and gets a session
+ * ID, which travels with every order it passes on. The OutboundDispatcher hands the engine's replies
+ * back to it on this same thread (sendEngineReject, sendOrderCancelReject), so they are numbered
+ * with this session's sequence numbers like every other message. They are written while the
+ * connection is open, including after a deliberate Logout, and flushed in one go per batch.
  *
  *   AWAITING_LOGON ── valid Logon ──▶ ACTIVE ── deliberate logout() ──▶ LOGOUT_SENT
  *         │                             │                                   │
@@ -62,7 +70,17 @@ final class FixSessionHandler extends ChannelInboundHandlerAdapter {
   static final byte[] TEXT_LOGOUT_ACKNOWLEDGED = ascii("Logout acknowledged");
   static final byte[] TEXT_EXCHANGE_BUSY = ascii("Exchange busy");
 
+  // 58 texts for engine replies (RoE: Engine replies)
+  static final byte[] TEXT_CL_ORD_ID_NOT_INCREASING = ascii("ClOrdID must be greater than the previous one");
+  static final byte[] TEXT_ORDER_BOOK_FULL = ascii("Order book full");
+  static final byte[] TEXT_TOO_LATE_TO_CANCEL = ascii("Too late to cancel");
+  static final byte[] TEXT_UNKNOWN_ORDER = ascii("Unknown order");
+  static final byte[] TEXT_DUPLICATE_CL_ORD_ID = ascii("Duplicate ClOrdID");
+  static final byte[] TEXT_DOES_NOT_MATCH_ORDER = ascii("Side, symbol or quantity does not match the order");
+  static final byte[] TEXT_OTHER = ascii("Other");
+
   private final SessionRegistry registry;
+  private final SessionDirectory directory;
   private final OrderSink orderSink;
   private final LongSupplier wallClock;
 
@@ -77,6 +95,8 @@ final class FixSessionHandler extends ChannelInboundHandlerAdapter {
   private State state = State.AWAITING_LOGON;
   private int clientIndex = FixMessage.COMP_ID_ABSENT;
   private boolean holdsRegistrySlot;
+  private long sessionId = FixMessage.NOT_SET; // set at Logon by the SessionDirectory
+  private boolean engineRepliesUnflushed;
   private int expectedInboundSeqNum = 1;
   private int nextOutboundSeqNum = 1;
 
@@ -90,19 +110,72 @@ final class FixSessionHandler extends ChannelInboundHandlerAdapter {
   private long testRequestSentNanos;
   private long logoutSentNanos;
 
-  FixSessionHandler(SessionRegistry registry, OrderSink orderSink, LongSupplier wallClock) {
+  FixSessionHandler(SessionRegistry registry, SessionDirectory directory, OrderSink orderSink, LongSupplier wallClock) {
     this.registry = registry;
+    this.directory = directory;
     this.orderSink = orderSink;
     this.wallClock = wallClock;
   }
 
   // the handlers one connection needs, in order. used by the server bootstrap and by tests
-  static void configurePipeline(ChannelPipeline pipeline, SessionRegistry registry, OrderSink orderSink, LongSupplier wallClock) {
-    pipeline.addLast(new FixFrameDecoder(), new FixSessionHandler(registry, orderSink, wallClock));
+  static void configurePipeline(ChannelPipeline pipeline, SessionRegistry registry, SessionDirectory directory,
+      OrderSink orderSink, LongSupplier wallClock) {
+    pipeline.addLast(new FixFrameDecoder(), new FixSessionHandler(registry, directory, orderSink, wallClock));
   }
 
   State state() {
     return state;
+  }
+
+  long sessionId() {
+    return sessionId;
+  }
+
+  // engine replies, called by the OutboundDispatcher on this session's thread. written but not
+  // flushed: the dispatcher flushes once after a whole batch. false if the connection has closed
+
+  // session Reject (35=3) for a NewOrderSingle the engine refused: 45 = refSeqNum, 373=99, no 371
+  boolean sendEngineReject(int refSeqNum, byte rejectReason) {
+    if (!isOpenForEngineReplies()) return false;
+    byte[] text = switch (rejectReason) {
+      case OutboundEvent.REJECT_CL_ORD_ID_NOT_INCREASING -> TEXT_CL_ORD_ID_NOT_INCREASING;
+      case OutboundEvent.REJECT_ORDER_BOOK_FULL -> TEXT_ORDER_BOOK_FULL;
+      default -> TEXT_OTHER;
+    };
+    ByteBuf buffer = buffer();
+    encoder.encodeReject(buffer, clientIndex, nextOutboundSeqNum++, wallClock.getAsLong(),
+        refSeqNum, FixMessage.NOT_SET, FixMessage.REJECT_OTHER, text);
+    write(buffer);
+    return true;
+  }
+
+  // Order Cancel Reject (35=9). orderId NOT_SET writes 37=NONE
+  boolean sendOrderCancelReject(int orderId, long clOrdId, long origClOrdId, byte ordStatus, int cxlRejReason) {
+    if (!isOpenForEngineReplies()) return false;
+    byte[] text = switch (cxlRejReason) {
+      case FixEncoder.CXL_REJ_REASON_TOO_LATE_TO_CANCEL -> TEXT_TOO_LATE_TO_CANCEL;
+      case FixEncoder.CXL_REJ_REASON_UNKNOWN_ORDER -> TEXT_UNKNOWN_ORDER;
+      case FixEncoder.CXL_REJ_REASON_DUPLICATE_CL_ORD_ID -> TEXT_DUPLICATE_CL_ORD_ID;
+      case FixEncoder.CXL_REJ_REASON_OTHER -> TEXT_DOES_NOT_MATCH_ORDER;
+      default -> TEXT_OTHER;
+    };
+    ByteBuf buffer = buffer();
+    encoder.encodeOrderCancelReject(buffer, clientIndex, nextOutboundSeqNum++, wallClock.getAsLong(),
+        orderId, clOrdId, origClOrdId, ordStatus, cxlRejReason, text);
+    write(buffer);
+    return true;
+  }
+
+  void flushEngineReplies() {
+    if (engineRepliesUnflushed) {
+      engineRepliesUnflushed = false;
+      ctx.flush();
+    }
+  }
+
+  // RoE: engine replies are sent while the connection is open, including after a deliberate Logout
+  private boolean isOpenForEngineReplies() {
+    return (state == State.ACTIVE || state == State.LOGOUT_SENT) && ctx.channel().isActive();
   }
 
   // deliberate logout, e.g. exchange shutdown. safe to call from any thread
@@ -149,6 +222,7 @@ final class FixSessionHandler extends ChannelInboundHandlerAdapter {
     if (timer != null) timer.cancel(false);
     if (holdsRegistrySlot) {
       registry.release(clientIndex);
+      directory.unregister(clientIndex, this);
       holdsRegistrySlot = false;
     }
     ctx.fireChannelInactive();
@@ -217,6 +291,7 @@ final class FixSessionHandler extends ChannelInboundHandlerAdapter {
       logoutAndClose(TEXT_ALREADY_LOGGED_ON); // the existing session keeps the slot
     } else {
       holdsRegistrySlot = true;
+      sessionId = directory.register(clientIndex, this);
       expectedInboundSeqNum = 2;
       ByteBuf buffer = buffer();
       encoder.encodeLogon(buffer, clientIndex, nextOutboundSeqNum++, wallClock.getAsLong());
@@ -281,10 +356,10 @@ final class FixSessionHandler extends ChannelInboundHandlerAdapter {
       case FixMessage.MSG_TYPE_REJECT -> { } // logged only, no reply
       case FixMessage.MSG_TYPE_LOGOUT -> logoutAndClose(TEXT_LOGOUT_ACKNOWLEDGED);
       case FixMessage.MSG_TYPE_NEW_ORDER_SINGLE -> {
-        if (!orderSink.onNewOrderSingle(clientIndex, message)) rejectExchangeBusy();
+        if (!orderSink.onNewOrderSingle(clientIndex, sessionId, message)) rejectExchangeBusy();
       }
       case FixMessage.MSG_TYPE_ORDER_CANCEL_REQUEST -> {
-        if (!orderSink.onOrderCancelRequest(clientIndex, message)) rejectExchangeBusy();
+        if (!orderSink.onOrderCancelRequest(clientIndex, sessionId, message)) rejectExchangeBusy();
       }
       default -> { }
     }
@@ -363,6 +438,13 @@ final class FixSessionHandler extends ChannelInboundHandlerAdapter {
   private void send(ByteBuf buffer) {
     lastSentNanos = now();
     ctx.writeAndFlush(buffer, ctx.voidPromise());
+  }
+
+  // like send, but left for flushEngineReplies to flush
+  private void write(ByteBuf buffer) {
+    lastSentNanos = now();
+    ctx.write(buffer, ctx.voidPromise());
+    engineRepliesUnflushed = true;
   }
 
   // error Logout: close as soon as it has been sent, without waiting for a reply

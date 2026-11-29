@@ -112,13 +112,13 @@ final class FixServerTest {
     final List<String> received = new CopyOnWriteArrayList<>();
 
     @Override
-    public boolean onNewOrderSingle(int clientIndex, FixMessage message) {
+    public boolean onNewOrderSingle(int clientIndex, long sessionId, FixMessage message) {
       received.add("D client=" + clientIndex + " clOrdId=" + message.clOrdId + " thread=" + Thread.currentThread().getName());
       return true;
     }
 
     @Override
-    public boolean onOrderCancelRequest(int clientIndex, FixMessage message) {
+    public boolean onOrderCancelRequest(int clientIndex, long sessionId, FixMessage message) {
       received.add("F client=" + clientIndex);
       return true;
     }

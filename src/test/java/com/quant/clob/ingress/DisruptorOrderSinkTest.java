@@ -17,6 +17,7 @@ import com.quant.clob.disruptor.InboundEvent;
 final class DisruptorOrderSinkTest {
 
   private static final int RING_SIZE = 8;
+  private static final long SESSION_ID = 42;
 
   private RingBuffer<InboundEvent> ringBuffer;
   private Sequence consumer; // a consumer that only moves when a test moves it, so the ring can fill up
@@ -66,12 +67,13 @@ final class DisruptorOrderSinkTest {
   @Test
   void newOrder_CopiedIntoRing() {
     long before = System.nanoTime();
-    assertEquals(true, sink.onNewOrderSingle(3, newOrder(1001)));
+    assertEquals(true, sink.onNewOrderSingle(3, SESSION_ID, newOrder(1001)));
     assertEquals(0, ringBuffer.getCursor());
 
     InboundEvent event = ringBuffer.get(0);
     assertEquals(InboundEvent.NEW_ORDER, event.type);
     assertEquals(3, event.clientIndex);
+    assertEquals(SESSION_ID, event.sessionId);
     assertEquals(7, event.msgSeqNum);
     assertEquals(1001, event.clOrdId);
     assertEquals(InboundEvent.NOT_SET, event.origClOrdId);
@@ -89,7 +91,7 @@ final class DisruptorOrderSinkTest {
     FixMessage message = newOrder(1001);
     message.isMarketOrder = true;
     message.priceTicks = FixMessage.NOT_SET;
-    sink.onNewOrderSingle(3, message);
+    sink.onNewOrderSingle(3, SESSION_ID, message);
     assertEquals(true, ringBuffer.get(0).isMarketOrder);
     assertEquals(FixMessage.NOT_SET, ringBuffer.get(0).priceTicks);
   }
@@ -100,14 +102,15 @@ final class DisruptorOrderSinkTest {
     FixMessage marketOrder = newOrder(1001);
     marketOrder.isMarketOrder = true;
     for (int i = 0; i < RING_SIZE; i++) {
-      sink.onNewOrderSingle(3, marketOrder);
+      sink.onNewOrderSingle(3, SESSION_ID, marketOrder);
     }
     consumer.set(RING_SIZE - 1);
-    assertEquals(true, sink.onOrderCancelRequest(4, cancel(1002, 1001))); // reuses slot 0
+    assertEquals(true, sink.onOrderCancelRequest(4, SESSION_ID, cancel(1002, 1001))); // reuses slot 0
 
     InboundEvent event = ringBuffer.get(RING_SIZE);
     assertEquals(InboundEvent.CANCEL, event.type);
     assertEquals(4, event.clientIndex);
+    assertEquals(SESSION_ID, event.sessionId);
     assertEquals(8, event.msgSeqNum);
     assertEquals(1002, event.clOrdId);
     assertEquals(1001, event.origClOrdId);
@@ -121,34 +124,34 @@ final class DisruptorOrderSinkTest {
   @Test
   void ringFull_ReturnsFalseWithoutOverwriting() {
     for (int i = 1; i <= RING_SIZE; i++) {
-      assertEquals(true, sink.onNewOrderSingle(1, newOrder(i)));
+      assertEquals(true, sink.onNewOrderSingle(1, SESSION_ID, newOrder(i)));
     }
-    assertEquals(false, sink.onNewOrderSingle(1, newOrder(99)));
-    assertEquals(false, sink.onOrderCancelRequest(1, cancel(100, 1)));
+    assertEquals(false, sink.onNewOrderSingle(1, SESSION_ID, newOrder(99)));
+    assertEquals(false, sink.onOrderCancelRequest(1, SESSION_ID, cancel(100, 1)));
     assertEquals(RING_SIZE - 1, ringBuffer.getCursor());
     assertEquals(1, ringBuffer.get(0).clOrdId); // the oldest unconsumed event is untouched
 
     consumer.set(0); // the engine consumes one event, freeing one slot
-    assertEquals(true, sink.onNewOrderSingle(1, newOrder(101)));
-    assertEquals(false, sink.onNewOrderSingle(1, newOrder(102)));
+    assertEquals(true, sink.onNewOrderSingle(1, SESSION_ID, newOrder(101)));
+    assertEquals(false, sink.onNewOrderSingle(1, SESSION_ID, newOrder(102)));
   }
 
   @Test
   void halted_ReturnsFalseAndPublishesNothing() {
     halted.set(true);
-    assertEquals(false, sink.onNewOrderSingle(1, newOrder(1)));
-    assertEquals(false, sink.onOrderCancelRequest(1, cancel(2, 1)));
+    assertEquals(false, sink.onNewOrderSingle(1, SESSION_ID, newOrder(1)));
+    assertEquals(false, sink.onOrderCancelRequest(1, SESSION_ID, cancel(2, 1)));
     assertEquals(-1, ringBuffer.getCursor());
   }
 
   // a single producer ring corrupts silently if two threads publish, so the sink refuses the second thread
   @Test
   void singleProducer_SecondThreadRefused() throws InterruptedException {
-    sink.onNewOrderSingle(1, newOrder(1));
+    sink.onNewOrderSingle(1, SESSION_ID, newOrder(1));
     AtomicReference<Throwable> thrown = new AtomicReference<>();
     Thread other = new Thread(() -> {
       try {
-        sink.onNewOrderSingle(1, newOrder(2));
+        sink.onNewOrderSingle(1, SESSION_ID, newOrder(2));
       } catch (Throwable t) {
         thrown.set(t);
       }
@@ -163,8 +166,8 @@ final class DisruptorOrderSinkTest {
   void multiProducer_AnyThreadAllowed() throws InterruptedException {
     RingBuffer<InboundEvent> multi = RingBuffer.createMultiProducer(InboundEvent::new, RING_SIZE);
     DisruptorOrderSink multiSink = new DisruptorOrderSink(multi, () -> false, false);
-    multiSink.onNewOrderSingle(1, newOrder(1));
-    Thread other = new Thread(() -> multiSink.onNewOrderSingle(1, newOrder(2)));
+    multiSink.onNewOrderSingle(1, SESSION_ID, newOrder(1));
+    Thread other = new Thread(() -> multiSink.onNewOrderSingle(1, SESSION_ID, newOrder(2)));
     other.start();
     other.join();
     assertEquals(1, multi.getCursor());
@@ -186,14 +189,14 @@ final class DisruptorOrderSinkTest {
     com.sun.management.ThreadMXBean threads = (com.sun.management.ThreadMXBean) ManagementFactory.getThreadMXBean();
 
     for (int i = 0; i < 200_000; i++) {
-      wrappingSink.onNewOrderSingle(1, order);
-      wrappingSink.onOrderCancelRequest(1, cancelRequest);
+      wrappingSink.onNewOrderSingle(1, SESSION_ID, order);
+      wrappingSink.onOrderCancelRequest(1, SESSION_ID, cancelRequest);
     }
     long threadId = Thread.currentThread().threadId();
     long before = threads.getThreadAllocatedBytes(threadId);
     for (int i = 0; i < 100_000; i++) {
-      wrappingSink.onNewOrderSingle(1, order);
-      wrappingSink.onOrderCancelRequest(1, cancelRequest);
+      wrappingSink.onNewOrderSingle(1, SESSION_ID, order);
+      wrappingSink.onOrderCancelRequest(1, SESSION_ID, cancelRequest);
     }
     assertEquals(0, threads.getThreadAllocatedBytes(threadId) - before);
   }

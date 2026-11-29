@@ -47,6 +47,15 @@ public interface EngineResponses {
     }
   }
 
+  // called before the engine handles each inbound event, with the session it arrived on, so a reply
+  // can be routed back to that session without the engine knowing about sessions
+  default void onEventStart(long sessionId) {
+  }
+
+  // called after the last event of a Disruptor batch, so replies can be sent on in one go
+  default void endOfBatch() {
+  }
+
   // session Reject for a NewOrderSingle: 45 = msgSeqNum, 373 = 99
   void rejectNewOrder(int clientIndex, int msgSeqNum, NewOrderRejectReason reason);
 

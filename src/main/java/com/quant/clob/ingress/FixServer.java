@@ -26,6 +26,8 @@ import io.netty.channel.socket.SocketChannel;
 import io.netty.channel.socket.nio.NioServerSocketChannel;
 import io.netty.util.concurrent.GlobalEventExecutor;
 
+import com.quant.clob.disruptor.OutboundRing;
+
 /**
  * The FIX TCP server: listens on a port, gives every accepted connection its own
  * FixFrameDecoder → FixSessionHandler pipeline, and shuts down by logging every client out.
@@ -35,6 +37,11 @@ import io.netty.util.concurrent.GlobalEventExecutor;
  * one thread, so the Disruptor can use its single producer mode.
  *
  * Uses Linux's native epoll transport when it's available, NIO otherwise.
+ *
+ * Engine replies (step 9): with an OutboundRing, an OutboundDispatcher drains it on the worker
+ * thread and hands each reply to its session through the SessionDirectory. Both rely on there being
+ * exactly one worker thread, so every session and the dispatcher share it. More worker threads would
+ * need one outbound ring and one directory per thread.
  *
  * Start up: engine (OrderSink) first, then start(). Shut down: stop(), then the engine.
  */
@@ -63,6 +70,8 @@ final class FixServer {
   private final OrderSink orderSink;
   private final LongSupplier wallClock;
   private final SessionRegistry registry = new SessionRegistry();
+  private final SessionDirectory directory = new SessionDirectory();
+  private final OutboundDispatcher dispatcher; // null without an outbound ring
 
   private EventLoopGroup bossGroup;
   private EventLoopGroup workerGroup;
@@ -70,10 +79,16 @@ final class FixServer {
   private Channel serverChannel;
   private boolean usesEpoll;
 
+  // without engine replies: they are not delivered
   FixServer(Config config, OrderSink orderSink, LongSupplier wallClock) {
+    this(config, orderSink, wallClock, null);
+  }
+
+  FixServer(Config config, OrderSink orderSink, LongSupplier wallClock, OutboundRing outboundRing) {
     this.config = config;
     this.orderSink = orderSink;
     this.wallClock = wallClock;
+    this.dispatcher = outboundRing == null ? null : new OutboundDispatcher(outboundRing, directory);
   }
 
   // binds and returns once the server is accepting connections. a failed bind (e.g. port in use)
@@ -88,6 +103,9 @@ final class FixServer {
     bossGroup = new MultiThreadIoEventLoopGroup(1, ioHandlerFactory);
     workerGroup = new MultiThreadIoEventLoopGroup(WORKER_THREADS, ioHandlerFactory);
     connections = new DefaultChannelGroup("fix-connections", GlobalEventExecutor.INSTANCE);
+    if (dispatcher != null) {
+      dispatcher.start(workerGroup.next()); // the only worker event loop, shared with every session
+    }
 
     ServerBootstrap bootstrap = new ServerBootstrap()
         .group(bossGroup, workerGroup)
@@ -102,7 +120,7 @@ final class FixServer {
           @Override
           protected void initChannel(SocketChannel channel) {
             connections.add(channel); // removed automatically when the channel closes
-            FixSessionHandler.configurePipeline(channel.pipeline(), registry, orderSink, wallClock);
+            FixSessionHandler.configurePipeline(channel.pipeline(), registry, directory, orderSink, wallClock);
           }
         });
 
@@ -163,6 +181,10 @@ final class FixServer {
 
   ChannelGroup connections() {
     return connections;
+  }
+
+  OutboundDispatcher dispatcher() {
+    return dispatcher;
   }
 
   SessionRegistry registry() {

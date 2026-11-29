@@ -140,6 +140,10 @@ public final class MatchingEngine implements OrderBookListener {
     }
   }
 
+  EngineResponses responses() {
+    return responses;
+  }
+
   // for tests and monitoring
 
   OrderBook orderBook() {

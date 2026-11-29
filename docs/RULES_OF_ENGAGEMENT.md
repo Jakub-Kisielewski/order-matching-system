@@ -117,6 +117,22 @@ Multiple clients may be connected at the same time. Each CompID may have at most
 - The rejection is a session Reject with `373=99` (Other) and `58=Order book full`. `371` is not sent. The order reached the engine, so its ClOrdID is used up.
 - Order Cancel Requests are never rejected for capacity.
 
+## Engine replies
+Some messages are answered by the matching engine rather than by the session:
+
+| Message | Engine reply | Fields |
+|---|---|---|
+| NewOrderSingle whose ClOrdID isn't greater than the client's previous one (see Order identifiers) | Session Reject (`35=3`) | `45` = the NewOrderSingle's `34`, `373=99`, no `371`, `58=ClOrdID must be greater than the previous one` |
+| NewOrderSingle that doesn't fit (see Capacity limits) | Session Reject (`35=3`) | `45` = the NewOrderSingle's `34`, `373=99`, no `371`, `58=Order book full` |
+| Order Cancel Request that can't be carried out | Order Cancel Reject (`35=9`) | See `9 - Order Cancel Reject` |
+
+How engine replies are delivered:
+- A reply is sent on the session the message arrived on, numbered with that session's outbound sequence numbers like any other message.
+- Engine replies are sent in the order the engine made its decisions.
+- Engine replies are produced separately from the session's own replies, so they can arrive after a session reply to a later message. For example, after a NewOrderSingle (`34=5`) and a Test Request (`34=6`), the Heartbeat answering the Test Request may arrive before the Reject for the NewOrderSingle. Use `45` (or `11`/`41` on an Order Cancel Reject) to match a reply to its message.
+- Replies are sent while the connection is open, including after the exchange has sent a deliberate Logout.
+- If the session has ended before the reply is ready (the client disconnected or logged out, or logged on again as a new session), the reply is not delivered.
+
 ## Order identifiers
 - `11` ClOrdID is chosen by the client and is a number (see Data formats). Each ClOrdID a client sends must be greater than every ClOrdID that client has sent before during the trading day (the lifetime of the exchange process), across all of its sessions. Gaps are allowed: `1`, `2`, `5`, `9` is a valid sequence.
 - New orders and cancel requests share one sequence. A cancel request needs its own ClOrdID, greater than the previous one, and it uses that ClOrdID up even though a cancel isn't an order.
@@ -233,12 +249,14 @@ Direction: Outbound
 
 `102` values used by the exchange:
 
-| Value | Meaning | Used for |
-|---|---|---|
-| 0 | Too late to cancel | The order is no longer live (already filled or cancelled) |
-| 1 | Unknown order | No order with that `41` exists for this client. Also used for orders belonging to another client, so their existence isn't revealed |
-| 6 | Duplicate ClOrdID received | The cancel request's own `11` isn't greater than the client's previous ClOrdID |
-| 99 | Other | `54`, `55` or `38` don't match the original order |
+| Value | Meaning | Used for | `58` |
+|---|---|---|---|
+| 0 | Too late to cancel | The order is no longer live (already filled or cancelled) | `Too late to cancel` |
+| 1 | Unknown order | No order with that `41` exists for this client. Also used for orders belonging to another client, so their existence isn't revealed | `Unknown order` |
+| 6 | Duplicate ClOrdID received | The cancel request's own `11` isn't greater than the client's previous ClOrdID | `Duplicate ClOrdID` |
+| 99 | Other | `54`, `55` or `38` don't match the original order | `Side, symbol or quantity does not match the order` |
+
+An Order Cancel Reject is an engine reply: see Engine replies for how it is delivered.
 
 ## Not yet supported
 - ExecutionReport (`35=8`). Until it's added:

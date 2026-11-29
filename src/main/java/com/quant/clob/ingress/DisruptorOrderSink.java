@@ -34,16 +34,16 @@ final class DisruptorOrderSink implements OrderSink {
   }
 
   @Override
-  public boolean onNewOrderSingle(int clientIndex, FixMessage message) {
-    return publish(InboundEvent.NEW_ORDER, clientIndex, message);
+  public boolean onNewOrderSingle(int clientIndex, long sessionId, FixMessage message) {
+    return publish(InboundEvent.NEW_ORDER, clientIndex, sessionId, message);
   }
 
   @Override
-  public boolean onOrderCancelRequest(int clientIndex, FixMessage message) {
-    return publish(InboundEvent.CANCEL, clientIndex, message);
+  public boolean onOrderCancelRequest(int clientIndex, long sessionId, FixMessage message) {
+    return publish(InboundEvent.CANCEL, clientIndex, sessionId, message);
   }
 
-  private boolean publish(byte type, int clientIndex, FixMessage message) {
+  private boolean publish(byte type, int clientIndex, long sessionId, FixMessage message) {
     if (singleProducer) checkProducerThread();
     if (halted.getAsBoolean()) return false; // the engine has stopped: queueing more would never be processed
 
@@ -58,6 +58,7 @@ final class DisruptorOrderSink implements OrderSink {
       InboundEvent event = ringBuffer.get(sequence);
       event.type = type;
       event.clientIndex = clientIndex;
+      event.sessionId = sessionId;
       event.msgSeqNum = message.msgSeqNum;
       event.clOrdId = message.clOrdId;
       event.origClOrdId = type == InboundEvent.CANCEL ? message.origClOrdId : InboundEvent.NOT_SET;

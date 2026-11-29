@@ -114,4 +114,58 @@ final class EngineEventHandlerTest {
     event.type = 'X';
     assertThrows(IllegalStateException.class, () -> handle(event));
   }
+
+  // the responses learn each event's session before the engine handles it, and the end of each batch
+  @Test
+  void responses_ToldSessionBeforeEachEventAndEndOfBatch() {
+    List<String> calls = new ArrayList<>();
+    MatchingEngine tracked = new MatchingEngine(new EngineResponses() {
+      @Override
+      public void onEventStart(long sessionId) {
+        calls.add("start session=" + sessionId);
+      }
+
+      @Override
+      public void endOfBatch() {
+        calls.add("endOfBatch");
+      }
+
+      @Override
+      public void rejectNewOrder(int clientIndex, int msgSeqNum, NewOrderRejectReason reason) {
+        calls.add("reject seq=" + msgSeqNum);
+      }
+
+      @Override
+      public void rejectCancel(int clientIndex, long clOrdId, long origClOrdId, int orderId, byte ordStatus, CancelRejectReason reason) {
+        calls.add("rejectCancel clOrdId=" + clOrdId);
+      }
+    }, 100, 50);
+    EngineEventHandler trackedHandler = new EngineEventHandler(tracked);
+
+    InboundEvent first = newOrder(1, 2, 5, true, false, 10, 100);
+    first.sessionId = 11;
+    InboundEvent duplicate = newOrder(1, 3, 5, true, false, 10, 100);
+    duplicate.sessionId = 11;
+    InboundEvent unknownCancel = cancel(2, 2, 1, 99, true, 10);
+    unknownCancel.sessionId = 12;
+    trackedHandler.onEvent(first, 0, false);
+    trackedHandler.onEvent(duplicate, 1, false);
+    trackedHandler.onEvent(unknownCancel, 2, true);
+
+    assertEquals(List.of(
+        "start session=11",
+        "start session=11", "reject seq=3",
+        "start session=12", "rejectCancel clOrdId=1",
+        "endOfBatch"), calls);
+  }
+
+  // engines replying to responses that ignore the batch hooks (e.g. DISCARD) still work
+  @Test
+  void responsesWithoutHooks_StillWork() {
+    MatchingEngine discarding = new MatchingEngine(EngineResponses.DISCARD, 100, 50);
+    EngineEventHandler discardingHandler = new EngineEventHandler(discarding);
+    discardingHandler.onEvent(newOrder(1, 2, 5, true, false, 10, 100), 0, true);
+    discardingHandler.onEvent(newOrder(1, 3, 5, true, false, 10, 100), 1, true);
+    assertEquals(1, discarding.liveOrderCount());
+  }
 }

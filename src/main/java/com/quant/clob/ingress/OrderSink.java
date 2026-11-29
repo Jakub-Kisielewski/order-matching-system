@@ -9,10 +9,13 @@ package com.quant.clob.ingress;
  *
  * Each method returns true if the message was accepted, or false if it couldn't be queued because
  * the exchange is busy. The session then sends the RoE's "Exchange busy" Reject.
+ *
+ * sessionId identifies the session the message arrived on, so the engine's reply can be routed back
+ * to it (see SessionDirectory).
  */
 interface OrderSink {
 
-  boolean onNewOrderSingle(int clientIndex, FixMessage message);
+  boolean onNewOrderSingle(int clientIndex, long sessionId, FixMessage message);
 
-  boolean onOrderCancelRequest(int clientIndex, FixMessage message);
+  boolean onOrderCancelRequest(int clientIndex, long sessionId, FixMessage message);
 }

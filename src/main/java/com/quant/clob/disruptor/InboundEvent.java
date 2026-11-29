@@ -18,6 +18,7 @@ public final class InboundEvent {
 
   public byte type; // NEW_ORDER or CANCEL
   public int clientIndex; // 1..100 for CLIENT1..CLIENT100
+  public long sessionId; // the FIX session the message arrived on, so the engine's reply goes back to that session
   public int msgSeqNum; // inbound 34, for the 45 of any Reject the engine sends back
   public long clOrdId; // 11
   public long origClOrdId; // 41, NOT_SET on a new order
@@ -32,7 +33,7 @@ public final class InboundEvent {
   // for debugging and test failure messages only: allocates
   @Override
   public String toString() {
-    return "InboundEvent{type=" + (char) type + ", client=" + clientIndex + ", seq=" + msgSeqNum + ", clOrdId=" + clOrdId
+    return "InboundEvent{type=" + (char) type + ", client=" + clientIndex + ", session=" + sessionId + ", seq=" + msgSeqNum + ", clOrdId=" + clOrdId
         + ", origClOrdId=" + origClOrdId + ", symbol=" + symbolId + ", buy=" + isBuy + ", market=" + isMarketOrder
         + ", qty=" + quantity + ", priceTicks=" + priceTicks + "}";
   }
